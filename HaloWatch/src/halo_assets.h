@@ -20,10 +20,10 @@ extern const HaloImage img_wcloud;  // wx_cloud.png, 87×72
 extern const HaloImage img_wcloud_sm;  // wx_cloud_sm.png, 56×47
 extern const HaloImage img_wrain;  // wx_rain.png, 68×73
 extern const HaloImage img_wrain_sm;  // wx_rain_sm.png, 50×53
-extern const HaloFont f_time;  // GoogleSansFlex.ttf 148 px, 12 букв, строка 186, базовая линия 143
-extern const HaloFont f_date;  // GoogleSansFlex.ttf 41 px, 38 букв, строка 52, базовая линия 40
-extern const HaloFont f_temp;  // GoogleSansFlex.ttf 58 px, 12 букв, строка 74, базовая линия 57
-extern const HaloImage img_partly;  // face_partly.png, 63×64
-extern const HaloImage img_sun;  // face_sun.png, 57×57
-extern const HaloImage img_cloud;  // face_cloud.png, 63×60
-extern const HaloImage img_rain;  // face_rain.png, 57×60
+extern const HaloFont f_time;  // GoogleSansFlex.ttf 118 px, 12 букв, строка 148, базовая линия 114
+extern const HaloFont f_date;  // GoogleSansFlex.ttf 33 px, 38 букв, строка 42, базовая линия 32
+extern const HaloFont f_temp;  // GoogleSansFlex.ttf 46 px, 12 букв, строка 59, базовая линия 45
+extern const HaloImage img_partly;  // face_partly.png, 52×52
+extern const HaloImage img_sun;  // face_sun.png, 46×46
+extern const HaloImage img_cloud;  // face_cloud.png, 52×50
+extern const HaloImage img_rain;  // face_rain.png, 48×48

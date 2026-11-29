@@ -53,7 +53,7 @@ static void settings_build() {
   float h[SE_N + 1];
   h[0] = M_HEAD_H;
   for (int i = 0; i < SE_N; i++) h[i + 1] = M_ITEM_H;
-  halo_list_init(se_list, h, SE_N + 1, 64, 330, true);
+  halo_list_init(se_list, h, SE_N + 1, 64, H - 110, true);
   se_mid_head = halo_text_mid(t_title, "Settings");
   se_mid_icon = halo_text_mid(ic24, SE_ROWS[0].icon);
 }

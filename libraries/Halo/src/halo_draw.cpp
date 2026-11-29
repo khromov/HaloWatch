@@ -500,6 +500,40 @@ void HALO_HOT halo_clip_circle(float cx, float cy, float r) {
   }
 }
 
+// ---------- Всё вне прямоугольника со скруглёнными углами — чёрным ----------
+// Как halo_clip_circle: снаружи — чёрный отрезком, внутри — не трогаем, по пикселю — только край (у прямых боков —
+// по пикселю с каждой стороны, в углах — по дуге). Полуширина строки — по её ближней и дальней к середине кромке
+void HALO_HOT halo_clip_rrect(float cx, float cy, float hw, float hh, float r) {
+  r = fmaxf(0, fminf(r, fminf(hw, hh)));
+  const float inv2r = 0.5f / fmaxf(r, 0.5f);
+  auto half = [&](float d) {  // полуширина на расстоянии d от середины по вертикали; −1 — мимо
+    if (d >= hh) return -1.0f;
+    const float q = d - (hh - r);
+    return q <= 0 ? hw : hw - r + halo_sqrt(fmaxf(0, r * r - q * q));
+  };
+  for (int y = hb.y; y < hb.y + hb.rows; y++) {
+    uint16_t *row = halo_row(y);
+    const float py = y + 0.5f, dy = fabsf(py - cy), ho = half(fmaxf(0, dy - 0.5f)), hi = half(dy + 0.5f);
+    if (ho < 0) {
+      halo_span(row, hb.x0, hb.x1, 0);
+      continue;
+    }
+    const int xa = max(hb.x0, ceil_i(cx - ho - 1)), xb = min(hb.x1, halo_floor(cx + ho));
+    if (xa > hb.x0) halo_span(row, hb.x0, min(xa - 1, hb.x1), 0);
+    if (xb < hb.x1) halo_span(row, max(xb + 1, hb.x0), hb.x1, 0);
+    int xi0 = xb + 1, xi1 = xb;  // внутри целиком — не трогаем
+    if (hi > 1) xi0 = max(xa, ceil_i(cx - hi + 0.5f)), xi1 = min(xb, halo_floor(cx + hi - 1.5f));
+    for (int x = xa; x <= xb; x++) {
+      if (x == xi0 && xi0 <= xi1) {
+        x = xi1;
+        continue;
+      }
+      const float cov = rrect_cov(x + 0.5f, py, cx, cy, hw, hh, r, inv2r);
+      if (cov < 1) halo_blend(row + x, 0, 0, 0, (int)((1 - cov) * 256));
+    }
+  }
+}
+
 // ---------- Маски: буквы и одноцветные значки ----------
 static inline int nib(const uint8_t *row, int i) {
   const uint8_t b = row[i >> 1];
@@ -717,7 +751,7 @@ bool halo_text_arc(HaloMask &m, const HaloFont &f, const char *s, float mid, flo
   };
   G gs[48];
   int n = 0;
-  const float width = halo_text_width(f, s, spacing), C = HALO_W / 2.0f;
+  const float width = halo_text_width(f, s, spacing), CX = HALO_CX, CY = HALO_CY;
   float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
   int pen = 0;
   for (const char *p = s; *p && n < 48;) {
@@ -729,7 +763,7 @@ bool halo_text_arc(HaloMask &m, const HaloFont &f, const char *s, float mid, flo
     if (g->w <= 1 && g->h <= 1) continue;
     const float th = bottom ? angle - gx / rad : angle + gx / rad, R = bottom ? rad - up : rad + up;
     G &q = gs[n++];
-    q = {g, C + R * sinf(th), C - R * cosf(th), bottom ? th + HALO_PI : th};
+    q = {g, CX + R * sinf(th), CY - R * cosf(th), bottom ? th + HALO_PI : th};
     const float e = sqrtf((float)(g->w * g->w + g->h * g->h)) / 2 + 1;
     x0 = fminf(x0, q.px - e), y0 = fminf(y0, q.py - e), x1 = fmaxf(x1, q.px + e), y1 = fmaxf(y1, q.py + e);
   }

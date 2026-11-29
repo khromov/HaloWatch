@@ -11,8 +11,9 @@
 // переход начинается через 3–5 кадров, пока новый экран рисуется в снимок). Здесь снимков нет: каждый экран ставит
 // свои элементы через «вид» (HaloView: сдвиг, масштаб от середины, яркость) и рисуется вживую — переход начинается в
 // том же кадре, а на шину, как всегда у Halo, уходит только изменившееся. Как у снимка:
-//   * главный, уменьшенный, остаётся круглым — после него всё вне его круга закрашивается чёрным (halo_clip_circle);
-//   * под новым — чёрный круг его размера: прозрачный, пока новый проявляется, потом — непрозрачный.
+//   * главный, уменьшенный, сохраняет форму панели — после него всё вне его прямоугольника со скруглёнными углами
+//     закрашивается чёрным (halo_clip_rrect);
+//   * под новым — чёрная «панель» его размера: прозрачная, пока новый проявляется, потом — непрозрачная.
 //
 // Циферблат под всем (halo_nav_face): главный экран над ним, переход между ними — как Fade у экрана поверх циферблата
 // (одна пружина p: 0 — циферблат, 1 — главный). Свайп вверх по циферблату: путь p = путь пальца / 280, циферблат уходит
@@ -27,13 +28,27 @@
 // Экран прямо поверх циферблата (halo_nav_face_open): одна пружина q (0 — циферблат, 1 — экран) и вид каждого из двух
 // по q — свой у каждого перехода (HALO_FX_*). Жест назад снизу прокручивает тот же переход пальцем: q = 1 − путь/280,
 // и содержимое ещё и чуть идёт за пальцем (четверть пути — пружиной обратно, когда отпустили). Фон у обоих чёрный,
-// поэтому ни круга под экраном, ни обрезки, ни перерисовки всего экрана не нужно: элементы сами сообщают, где
+// поэтому ни чёрной панели под экраном, ни обрезки, ни перерисовки всего экрана не нужно: элементы сами сообщают, где
 // изменились, — на шину уходят только они.
 #include "halo_internal.h"
 
 #pragma GCC optimize("O3", "fast-math")
 
-#define CX (HALO_W / 2.0f)
+#define CX HALO_CX
+#define CY HALO_CY
+
+// Чёрная «панель» (прямоугольник экрана со скруглёнными углами) — под открытым экраном и под экраном поверх циферблата
+static void panel_item(HaloItem &it) {
+  it.kind = HI_RRECT, it.color = 0, it.alpha = 0, it.w = HALO_W, it.h = HALO_H, it.r = HALO_CORNER;
+}
+// Полуширина такой панели в масштабе s на расстоянии dy от её середины по вертикали; −1 — строка мимо
+static float panel_half(float s, float dy) {
+  const float hw = HALO_W / 2.0f * s, hh = HALO_H / 2.0f * s, r = HALO_CORNER * s;
+  dy = fabsf(dy);
+  if (dy >= hh) return -1;
+  const float q = dy - (hh - r);
+  return q <= 0 ? hw : hw - r + halo_sqrt(fmaxf(0, r * r - q * q));
+}
 
 enum { V_HOME, V_TOP, V_OPEN, V_BACK };
 // Стопка экранов: scr[0] — главный, scr[1..depth] — открытые поверх него (из главного, из открытого — до NAV_MAX).
@@ -52,7 +67,7 @@ static struct {
   float nx, ns, na, ox, os, oa;  // открытый (n) и главный (o): сдвиг, масштаб, яркость
 } T;
 static HaloView v_home, v_top;
-static HaloItem cover;  // чёрный круг под открытым экраном (в переходе)
+static HaloItem cover;  // чёрная панель под открытым экраном (в переходе)
 static bool hide_under; // открытый экран в этом кадре непрозрачен — главный под ним не рисуем
 static int nav_owner;   // «хозяин» жеста назад (адрес для halo_finger_claim)
 
@@ -81,7 +96,7 @@ static HaloSpring over_q, over_pull;  // 0 — циферблат, 1 — экр�
 static HaloSpringK K_OVER_IN, K_OVER_OUT, K_PULL;
 static int over_owner;
 static HaloView v_over;
-static HaloItem over_cover;  // Zoom: чёрная «карточка» под экраном — циферблат за ней не просвечивает
+static HaloItem over_cover;  // Zoom: чёрная «карточка» (панель) под экраном — циферблат за ней не просвечивает
 
 void halo_view_commit(HaloItem &it, const HaloView &v) {
   it.x = halo_view_x(v, it.x), it.y = halo_view_y(v, it.y);
@@ -99,7 +114,7 @@ void halo_nav_begin(const HaloScreen &h) {
   K_OUT_SLIDE = halo_spring(halo_stiff(200), 0.8f);
   K_OUT_FADE = halo_spring(halo_stiff(1400), 1);
   K_DONE = halo_spring(halo_stiff(1500), 1);
-  cover.kind = HI_CIRCLE, cover.color = 0, cover.alpha = 0;
+  panel_item(cover);
   halo_command("back", [](const char *) { cmd_back = true; });
 }
 
@@ -135,7 +150,7 @@ void halo_nav_face(const HaloScreen &f, float zone) {
   K_OVER_IN = halo_spring(0.45f, 0.9f);  // открыть: ~0,45 с, почти без перелёта
   K_OVER_OUT = halo_spring(0.38f, 1);    // закрыть (со скоростью пальца)
   K_PULL = halo_spring(0.3f, 1);
-  over_cover.kind = HI_CIRCLE, over_cover.color = 0, over_cover.alpha = 0;
+  panel_item(over_cover);
   if (face.enter) face.enter();
   halo_command("face", [](const char *a) { cmd_face = strstr(a, "off") ? 1 : 0; });
 }
@@ -151,7 +166,7 @@ bool halo_nav_on_face() {
 void halo_nav_face_open(const HaloScreen &s, uint8_t fx, float x, float y, float w, float h) {
   if (!halo_nav_on_face()) return;
   over = s, over_on = true, over_fx = fx < HALO_FX_COUNT ? fx : 0, over_closing = false, over_drag = false;
-  over_x = x, over_y = y, over_s = fmaxf(w, h) / HALO_W;
+  over_x = x, over_y = y, over_s = fmaxf(w / HALO_W, h / HALO_H);
   halo_spring_set(over_q, 0), halo_spring_set(over_pull, 0);
   over_q.target = 1;
   if (over.enter) over.enter();
@@ -214,11 +229,11 @@ static void over_views(HaloView &vf, HaloView &vo) {
     case HALO_FX_ZOOM: {
       // Экран вырастает из элемента (масштаб — от его размера, центр — от его центра) и проявляется за первую треть;
       // циферблат гаснет под ним. Назад — тот же путь обратно, но циферблат проявляется раньше: его видно, пока тянут.
-      // Под экраном — чёрный круг его размера (over_cover): экран — непрозрачная карточка, а не надписи поверх цифр
+      // Под экраном — чёрная панель его размера (over_cover): экран — непрозрачная карточка, а не надписи поверх цифр
       // циферблата. Циферблат — без масштаба: раньше он ещё и «наезжал» на элемент (до 1,35), но огромные цифры с
       // масштабом — самое дорогое в кадре: циферблат в 1,2 раза крупнее — кадры открытия по 16 мс на ядро и разрывы
       const float s = over_s + (1 - over_s) * q;
-      vo = {(over_x - CX) * (1 - q), (over_y - CX) * (1 - q) - lift, s, halo_clamp01(q * 3), true};
+      vo = {(over_x - CX) * (1 - q), (over_y - CY) * (1 - q) - lift, s, halo_clamp01(q * 3), true};
       vf = {0, 0, 1, halo_clamp01(1 - q / (over_closing ? 0.65f : 0.35f))};
       break;
     }
@@ -260,9 +275,9 @@ static void over_views(HaloView &vf, HaloView &vo) {
   // смешиванием (в разы дешевле)
   over_cover.alpha = 0;
   if (over_fx == HALO_FX_ZOOM && vf.a > 0) {
-    // карточка непрозрачна уже к 1/6 пути, пока она маленькая: полупрозрачный чёрный круг — это смешивание каждого
+    // карточка непрозрачна уже к 1/6 пути, пока она маленькая: полупрозрачная чёрная панель — это смешивание каждого
     // пикселя под ним (большой — 10 мс кадра), непрозрачный — заливка, а циферблат под ним и не рисуется
-    over_cover.x = CX + vo.x, over_cover.y = CX + vo.y, over_cover.r = CX * vo.s;
+    over_cover.x = CX + vo.x, over_cover.y = CY + vo.y, over_cover.scale = vo.s;
     over_cover.alpha = over_closing ? vo.a : halo_clamp01(q * 6);
   }
   if (vf.a <= 0 || over_cover.alpha > 0) vo.over = false;
@@ -412,14 +427,14 @@ void halo_nav_update(float dt) {
     v_home = {T.ox, 0, T.os, T.oa};
     v_top = {T.nx, 0, T.ns, T.na, true};
     clip = true;
-    cover.x = CX + T.nx, cover.y = CX, cover.r = CX * T.ns;
-    // Чёрный круг под открытым экраном непрозрачен уже к четверти его проявления: полупрозрачный — это смешивание
+    cover.x = CX + T.nx, cover.y = CY, cover.scale = T.ns;
+    // Чёрная панель под открытым экраном непрозрачна уже к четверти его проявления: полупрозрачный — это смешивание
     // каждого пикселя под ним (а под ним — уменьшенный главный с карточками): 2–4 мс на ядро, у Settings кадры по 22 мс.
     // Непрозрачный — заливка, главный под ним не рисуется, а элементы открытого гаснут тусклым цветом на чёрном
     cover.alpha = view == V_OPEN && scr[depth].opaque && T.na < 0.999f ? 0 : halo_clamp01(T.na * 4);
     hide_under = cover.alpha >= 0.999f;
     if (hide_under) v_top.over = false;
-    halo_damage_all();  // уменьшенный главный обрезается по кругу — проще перерисовать всё (и так меняется всё)
+    halo_damage_all();  // уменьшенный главный обрезается по форме панели — проще перерисовать всё (и так меняется всё)
     settle_frame = true;
   } else {
     v_home = view == V_HOME ? id : hidden;
@@ -430,7 +445,7 @@ void halo_nav_update(float dt) {
   // Циферблат и главный по пути p (0 — циферблат, 1 — главный): тот, от кого уходим, гаснет за первую половину пути и
   // уменьшается к 0,92, тот, к кому идём, проявляется во второй, уменьшаясь с 1,08 до 1 (как Fade назад). Оба едут за
   // пальцем на четверть его пути: к главному — вверх, к циферблату — вниз. Фон у обоих чёрный, и вместе их не видно —
-  // ни чёрного круга под главным, ни перерисовки всего экрана: элементы сами сообщают, где изменились
+  // ни чёрной панели под главным, ни перерисовки всего экрана: элементы сами сообщают, где изменились
   if (has_face) {
     const float p = sheet.x, T = 0.25f * OVER_TRAVEL, oy = sheet_dir * (1 - p) * T;  // sheet_dir < 0 — в зеркале
     if (p <= 0.0005f) {
@@ -466,22 +481,20 @@ void halo_nav_update(float dt) {
   halo_item_commit(cover);
 }
 
-// Пачка целиком под кругом (cx, cy, r): обе её крайние строки внутри него по всей ширине круга экрана
-static bool band_under(float cx, float cy, float r) {
+// Пачка целиком под чёрной панелью c: обе её крайние строки внутри неё по всей своей части пачки
+static bool band_under(const HaloItem &c) {
   for (int k = 0; k < 2; k++) {
-    const float y = k ? hb.y + hb.rows - 0.5f : hb.y + 0.5f, ds = y - CX, dc = y - cy;
-    if (fabsf(dc) >= r) return false;
-    const float hs = halo_sqrt(fmaxf(0, CX * CX - ds * ds)), hc = halo_sqrt(r * r - dc * dc);
-    if (fmaxf(hb.x0, CX - hs) < cx - hc || fminf(hb.x1, CX + hs) > cx + hc) return false;
+    const float y = k ? hb.y + hb.rows - 0.5f : hb.y + 0.5f, h = panel_half(c.scale, y - c.y);
+    if (h < 0 || hb.x0 < c.x - h || hb.x1 + 1 > c.x + h) return false;
   }
   return true;
 }
 
 void halo_nav_draw() {
-  // Циферблат — только в строках, которые главный закрывает не целиком; под главным — чёрный круг. Под чёрной
+  // Циферблат — только в строках, которые главный закрывает не целиком; под главным — чёрная панель. Под чёрной
   // карточкой экрана (Zoom) — тоже: там, где она закрывает всю строку, ни циферблат, ни её саму не рисуем
   const bool card = over_cover.shown && over_cover.alpha >= 0.999f;
-  const bool under = card && band_under(over_cover.x, over_cover.y, over_cover.r);
+  const bool under = card && band_under(over_cover);
   if (has_face && !under) {
     // Под непрозрачной карточкой циферблат в этой пачке — только левее и правее того, что она закрывает во всех её
     // строках (по самой дальней от центра карточки строке): огромные цифры за карточкой — работа впустую
@@ -489,7 +502,7 @@ void halo_nav_draw() {
     float hc = -1;
     if (card) {
       const float dm = fmaxf(fabsf(hb.y + 0.5f - over_cover.y), fabsf(hb.y + hb.rows - 0.5f - over_cover.y));
-      if (dm < over_cover.r) hc = halo_sqrt(over_cover.r * over_cover.r - dm * dm);
+      hc = panel_half(over_cover.scale, dm);
     }
     const int c0 = (int)(over_cover.x - hc) + 1, c1 = (int)(over_cover.x + hc) - 1;  // закрыто целиком
     if (hc > 2 && c0 < c1) {
@@ -502,18 +515,17 @@ void halo_nav_draw() {
     }
   }
   if (over_on && over.draw) over.draw();  // экран поверх циферблата
-  // Под непрозрачным открытым экраном главный не виден: рисуем его только левее круга открытого во всех строках
-  // пачки (его левый край — по самой дальней от центра строке пачки), как slide_draw в AmoledWear
+  // Под непрозрачным открытым экраном главный не виден: рисуем его только левее панели открытого во всех строках
+  // пачки (её левый край — по самой дальней от середины строке пачки), как slide_draw в AmoledWear
   const int x0 = hb.x0, x1 = hb.x1;
   if (hide_under) {
-    const float cx = CX + T.nx, r = CX * T.ns;
-    const float dm = fmaxf(fabsf(hb.y + 0.5f - CX), fabsf(hb.y + hb.rows - 0.5f - CX));
-    if (dm < r) hb.x1 = min(x1, (int)(cx - halo_sqrt(r * r - dm * dm)) + 1);
+    const float dm = fmaxf(fabsf(hb.y + 0.5f - CY), fabsf(hb.y + hb.rows - 0.5f - CY)), h = panel_half(T.ns, dm);
+    if (h >= 0) hb.x1 = min(x1, (int)(CX + T.nx - h) + 1);
   }
   const HaloScreen &lo = scr[depth ? depth - 1 : 0];
   if (hb.x0 <= hb.x1) {
     if (lo.draw) lo.draw();
-    if (clip) halo_clip_circle(CX + T.ox, CX, CX * T.os);
+    if (clip) halo_clip_rrect(CX + T.ox, CY, HALO_W / 2.0f * T.os, HALO_H / 2.0f * T.os, HALO_CORNER * T.os);
   }
   hb.x0 = x0, hb.x1 = x1;
   halo_item_draw(cover);

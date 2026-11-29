@@ -88,17 +88,17 @@ static void battery_poll() {
 #define BT_RED 0xFF453A    // 20 % and lower
 #define BT_SHADE 0x173A20  // the chart behind the time on USB
 #define BT_GRID 0x2C2C2E
-#define BT_HEAD_Y 72.0f
-#define BT_HERO_Y 134.0f   // the battery and the percent
-#define BT_STATUS_Y 184.0f
-#define BT_DETAIL_Y 210.0f
-#define BT_CAP_Y 240.0f    // "LAST 24 HOURS"
-#define BT_TOP 260.0f      // the chart: 100 % ... 0 %
-#define BT_BOT 350.0f
-#define BT_LEFT 76.0f
-#define BT_PITCH 5.5f      // a bar per slot: 4 px wide
-#define BT_STRIP_Y 364.0f  // the green strip under the time on USB
-#define BT_HOURS_Y 390.0f
+#define BT_HEAD_Y ry(72.0f)
+#define BT_HERO_Y ry(134.0f)   // the battery and the percent
+#define BT_STATUS_Y ry(184.0f)
+#define BT_DETAIL_Y ry(210.0f)
+#define BT_CAP_Y ry(240.0f)    // "LAST 24 HOURS"
+#define BT_TOP ry(260.0f)      // the chart: 100 % ... 0 %
+#define BT_BOT ry(350.0f)
+#define BT_PITCH 5.0f          // a bar per slot: 4 px wide
+#define BT_LEFT ((W - BH_N * BT_PITCH - 8 - 54) / 2)  // the chart and its labels ("100%": 54 px) — centered
+#define BT_STRIP_Y ry(364.0f)  // the green strip under the time on USB
+#define BT_HOURS_Y ry(390.0f)
 #define BT_RUNS 8          // shaded runs at most
 #define BT_MARKS 5         // hour marks at most
 static uint32_t bt_enter_ms;

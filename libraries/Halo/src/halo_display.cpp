@@ -1,15 +1,18 @@
-// Свой драйвер дисплея CO5300 (QSPI) для Halo.
+// Свой драйвер дисплея AMOLED-1.8 (QSPI) для Halo: CO5300 (плата V2) или SH8601 (V1) — протокол и включение у них
+// одни и те же (Waveshare шлёт обеим одну таблицу), разница — сдвиг столбцов: у CO5300 на этой панели 16, у SH8601 0.
 //
 // Шина SPI2 — только наша (в AmoledBoard её делили с Arduino_GFX и брали на каждый кадр — 0,06 мс, а окно первой
 // пачки шло через драйвер — ещё 0,21 мс). Драйвер ESP-IDF нужен лишь при запуске: включить панель и выставить
 // регистры SPI для трёх видов передачи. Их мы запоминаем и дальше повторяем сами, из IRAM.
 //
-// Протокол CO5300:
+// Протокол (CO5300 и SH8601):
 //   * команда — одной линией: байт 0x02, адрес 0x00 команда 0x00, данные;
 //   * пиксели — четырьмя линиями: байт 0x32, адрес 0x00 0x3C 0x00 («продолжить запись»), RGB565 старшим байтом;
-//   * окно: CASET (0x2A, столбцы со сдвигом 6), PASET (0x2B, строки), RAMWR (0x2C). Начало окна — чётное,
-//     конец — нечётный. Окно до низа экрана: следующая пачка под этой с теми же столбцами идёт без команд окна;
-//   * CS (GPIO12) — свой: низкий на время передачи.
+//   * окно: CASET (0x2A, столбцы со сдвигом x_off), PASET (0x2B, строки), RAMWR (0x2C). Начало окна — чётное,
+//     конец — нечётный (так в паспортах обеих). Окно до низа экрана: следующая пачка под этой с теми же столбцами идёт
+//     без команд окна;
+//   * CS (GPIO12) — свой: низкий на время передачи. Сброс и питание панели — на расширителе выводов (halo_touch.cpp:
+//     ht_bus_begin, до этого).
 // Очередь пачек: каждая — в своём DMA-буфере. Её отправляет прерывание канала DMA «всё ушло» (TOTAL_EOF): кончилась
 // пачка — тут же следующая. Свободный буфер ждём на семафоре (ядро спит, а не крутится в цикле: так было 2–4 мс
 // на кадр в AmoledBoard).
@@ -23,7 +26,6 @@
 #include <hal/spi_ll.h>
 #include <soc/gdma_channel.h>
 
-#define X_OFFSET 6          // смещение столбцов панели
 #define MAX_PX (HALO_ROWS * HALO_W)
 #define MAX_BUFS 4
 
@@ -36,6 +38,7 @@ enum { SHAPE_CMD4, SHAPE_CMD0, SHAPE_PX };
 static DRAM_ATTR Shape shapes[3];
 static DRAM_ATTR dma_descriptor_t desc[(MAX_PX * 2 + 4091) / 4092];
 static int dma_ch = -1;
+static int x_off;  // сдвиг столбцов панели
 static intr_handle_t dma_intr;
 
 struct Job {
@@ -199,7 +202,7 @@ uint16_t *hd_buffer() {
 
 void hd_send(int x0, int y, int w, int rows) {
   const bool cont = x0 == last_x && w == last_w && y == last_y;
-  const int x1 = x0 + X_OFFSET, x2 = x1 + w - 1, y2 = HALO_H - 1;  // окно — до низа экрана
+  const int x1 = x0 + x_off, x2 = x1 + w - 1, y2 = HALO_H - 1;  // окно — до низа экрана
   const uint8_t win[2][4] = {{(uint8_t)(x1 >> 8), (uint8_t)x1, (uint8_t)(x2 >> 8), (uint8_t)x2},
                              {(uint8_t)(y >> 8), (uint8_t)y, (uint8_t)(y2 >> 8), (uint8_t)y2}};
   last_x = x0, last_w = w, last_y = y + rows;
@@ -354,15 +357,14 @@ static void panel_cmd(uint8_t cmd, int data = -1) {
   idf_tx(dev_init, cmd, &d, data >= 0 ? 1 : 0, false);
 }
 
-bool hd_begin(uint32_t hz, int buffers, uint8_t brightness) {
-  // Падение во сне оставляет выводы тача и датчика движения «будить по уровню» с включённым прерыванием — перезагрузка
-  // это сохраняет, и первое же прерывание (здесь ставится их служба) зацикливалось: второе падение подряд и безопасный
-  // режим с чёрным экраном (halo_power.cpp). Сначала — сбросить
-  for (int p : {HALO_PIN_TP_INT, HALO_PIN_IMU_INT1, HALO_PIN_BOOT})
-    gpio_wakeup_disable((gpio_num_t)p), gpio_intr_disable((gpio_num_t)p);
+bool hd_begin(uint32_t hz, int buffers, uint8_t brightness, int x_offset) {
+  // Падение во сне оставляет вывод тача «будить по уровню» с включённым прерыванием — перезагрузка это сохраняет, и
+  // первое же прерывание (здесь ставится их служба) зацикливалось: второе падение подряд и безопасный режим с чёрным
+  // экраном (halo_power.cpp). Сначала — сбросить
+  for (int p : {HALO_PIN_TP_INT, HALO_PIN_BOOT}) gpio_wakeup_disable((gpio_num_t)p), gpio_intr_disable((gpio_num_t)p);
+  x_off = x_offset;
   gpio_set_direction((gpio_num_t)HALO_PIN_CS, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t)HALO_PIN_CS, 1);
-  gpio_set_direction((gpio_num_t)HALO_PIN_RST, GPIO_MODE_OUTPUT);
 
   spi_bus_config_t bus = {};
   bus.mosi_io_num = HALO_PIN_SD0;
@@ -383,13 +385,9 @@ bool hd_begin(uint32_t hz, int buffers, uint8_t brightness) {
   if (!dev_init || !dev_fast) return false;
 
   hc_stage(2);
-  // Сброс и включение (последовательность — как у Waveshare)
-  gpio_set_level((gpio_num_t)HALO_PIN_RST, 1);
-  delay(10);
-  gpio_set_level((gpio_num_t)HALO_PIN_RST, 0);
-  delay(120);
-  gpio_set_level((gpio_num_t)HALO_PIN_RST, 1);
-  delay(120);
+  // Включение (сброс уже был — расширителем; последовательность — как у Waveshare: BSP 2.0.3, обеим панелям одна)
+  panel_cmd(0x01);  // Software Reset
+  delay(80);
   panel_cmd(0x11);  // Sleep Out
   delay(120);
   panel_cmd(0xFE, 0x00);
@@ -410,7 +408,8 @@ bool hd_begin(uint32_t hz, int buffers, uint8_t brightness) {
     }
     memset(bufs[i], 0, MAX_PX * 2);
   }
-  const uint8_t caset[4] = {0, X_OFFSET, (uint8_t)((X_OFFSET + HALO_W - 1) >> 8), (uint8_t)(X_OFFSET + HALO_W - 1)};
+  const uint8_t caset[4] = {(uint8_t)(x_off >> 8), (uint8_t)x_off, (uint8_t)((x_off + HALO_W - 1) >> 8),
+                            (uint8_t)(x_off + HALO_W - 1)};
   const uint8_t paset[4] = {0, 0, (uint8_t)((HALO_H - 1) >> 8), (uint8_t)(HALO_H - 1)};
   idf_tx(dev_fast, 0x2A, caset, 4, false, SHAPE_CMD4);
   idf_tx(dev_fast, 0x2B, paset, 4, false);
@@ -443,7 +442,7 @@ bool hd_begin(uint32_t hz, int buffers, uint8_t brightness) {
   gpio_config(&te);
   gpio_install_isr_service(ESP_INTR_FLAG_IRAM);  // уже стоит — не страшно
   gpio_isr_handler_add((gpio_num_t)HALO_PIN_TE, te_isr, nullptr);
-  LOG("display: CO5300 ok, bus %lu MHz, %d DMA buffers, DMA channel %d\n", (unsigned long)(hz / 1000000), nbufs,
-      dma_ch);
+  LOG("display: %s ok, %dx%d, column offset %d, bus %lu MHz, %d DMA buffers, DMA channel %d\n",
+      x_off ? "CO5300" : "SH8601", HALO_W, HALO_H, x_off, (unsigned long)(hz / 1000000), nbufs, dma_ch);
   return true;
 }

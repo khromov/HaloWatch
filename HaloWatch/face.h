@@ -15,34 +15,37 @@
 // Positions are measured from the mockup (screen circle 1215 px -> 466 px, scale 0.3837): text by the middle of its
 // letters, the icon by its center. Font sizes come from the digit heights, weights from the amount of "ink"
 // (assets/halo.conf), the icons from shapes fitted to the mockup (assets/gen_icons.py). The whole face is then drawn
-// FACE_SCALE times larger around the screen center (asked for: closer to the edges); fonts and icons are made at that
-// size, not stretched at runtime.
+// FACE_SCALE times the mockup around the screen's middle (on the round 1.75C it was 1.2: closer to the edges; on this
+// 368 px wide screen 0.96 — the clock fills its width); fonts and icons are made at that size, not stretched at
+// runtime.
 // Commands: demo (as a tap), wx N (weather 0..3), fx N (another transition 0..2 until a reboot, to compare), tick [N] (the clock N minutes ahead),
 // day (a day ahead). Included from HaloWatch.ino after weather.h.
 
 #define FACE_DATE 0xC2C3CB  // the date: light gray with a cool tint
 #define FACE_WHITE 0xF8F7F9
 #define FACE_PILL 0x2D2F2F
-#define FACE_SCALE 1.2f  // the face is 1.2x the mockup (keep in sync with halo.conf and FACE_SCALE in gen_icons.py)
-// Mockup coordinates -> screen, scaled around the screen center; sizes and offsets — just times FACE_SCALE
-static inline float fsc(float v) {
-  return CX + (v - CX) * FACE_SCALE;
+#define FACE_SCALE 0.96f  // the face is 0.96x the mockup (keep in sync with halo.conf and FACE_SCALE in gen_icons.py)
+// The rectangle is taller than it is wide: the rows (date, clock, pill) are spread FACE_SPREAD times further apart than
+// the sizes are scaled
+#define FACE_SPREAD 1.2f
+// Mockup heights -> screen, scaled around the screen's middle; sizes and offsets — just times FACE_SCALE
+static inline float fsy(float v) {
+  return CY + (v - MOCK_C) * FACE_SCALE * FACE_SPREAD;
 }
-// The whole face up by FACE_LIFT: from the top of the date to the bottom of the pill it was 6.5 px below the circle's
-// center (measured on the board); lifted to the exact center it looked a little high — on the board 4 px lower was
-// picked, then 6 px more: the block's middle is 10 px below the circle's center (horizontally it is centered: the date
-// and the pill by their middles, the clock by its colon)
-#define FACE_LIFT -3.5f
+// The whole face up by FACE_LIFT (on the round 1.75C it was picked on the board: 3.5 px down). Here the block — from the
+// top of the date to the bottom of the pill — is 4 px below the screen's middle as it is (horizontally it is
+// centered: the date and the pill by their middles, the clock by its colon)
+#define FACE_LIFT 0.0f
 // Mockup measurements, board px
-#define FACE_DATE_Y (fsc(116.0f) - FACE_LIFT)   // middle of the date's capitals
-#define FACE_TIME_Y (fsc(219.2f) - FACE_LIFT)   // middle of the clock digits
-#define PILL_Y (fsc(336.1f) - FACE_LIFT)        // pill center
+#define FACE_DATE_Y (fsy(116.0f) - FACE_LIFT)   // middle of the date's capitals
+#define FACE_TIME_Y (fsy(219.2f) - FACE_LIFT)   // middle of the clock digits
+#define PILL_Y (fsy(336.1f) - FACE_LIFT)        // pill center
 #define PILL_H (75.6f * FACE_SCALE)
 #define PILL_W (186.1f * FACE_SCALE)          // pill width with "19°"
 #define PILL_ICON (53.5f * FACE_SCALE)        // icon center from the pill's left edge
-#define PILL_ICON_Y (fsc(337.0f) - FACE_LIFT)
+#define PILL_ICON_Y (fsy(337.0f) - FACE_LIFT)
 #define PILL_INK (95.2f * FACE_SCALE)         // left ink edge of "19°" from the pill's left edge
-#define PILL_TEMP_Y (fsc(338.0f) - FACE_LIFT)   // middle of the temperature digits
+#define PILL_TEMP_Y (fsy(338.0f) - FACE_LIFT)   // middle of the temperature digits
 #define FACE_ICON_RISE (10 * FACE_SCALE)      // a changing icon moves up by this much
 
 static const HaloImage *const FACE_ICON[4] = {&img_partly, &img_sun, &img_cloud, &img_rain};  // by WX_PARTLY ...

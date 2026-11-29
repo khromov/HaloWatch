@@ -1,6 +1,6 @@
 // weather.h — the "Weather" screen, laid out 1:1 like design/weather2_mockup.webp (the Pixel Watch weather tile):
 // the city, the current weather icon with the temperature and today's high and low, and a dark pill with the next three
-// hours (icon and time). Instead of the mockup's icon at the top — our clock along the top edge, as on the gallery;
+// hours (icon and time). Instead of the mockup's icon at the top — our clock at the top edge, as on the gallery;
 // the weather icons are ours (assets/gen_icons.py), sized like the mockup's. Four pages — four cities — slide
 // sideways exactly like the gallery's "Pages": the leaving page shrinks to its edge and dims, the dot at the bottom
 // stretches like a worm. Page 0 is "here": the same weather as the watch face shows (the face changes it).
@@ -10,12 +10,12 @@
 //
 // Everything sits on black and nothing moves at rest, so Halo sends nothing to the display after the screen
 // has been drawn once. Positions are measured from the mockup (screen circle 1229 px -> 466 px, scale 0.3792), in
-// board pixels: text by the middle of its letters (halo_text_mid) and by its ink — centered or right-aligned, as
+// pixels of that round screen, and put around this screen's center (wsx, wsy; the pill is narrower — the screen is): text by the middle of its letters (halo_text_mid) and by its ink — centered or right-aligned, as
 // the mockup shows it, whatever the side bearings of the digits (wx_ink_x); icons by their centers. Font sizes come
 // from the letter heights, weights from the amount of "ink" (assets/halo.conf). The whole screen is then drawn
 // WX_SCALE times larger around the screen center (asked for: closer to the edges); fonts and icons are made at that
 // size, not stretched at runtime.
-// Included from HaloWatch.ino after the shared helpers (TEXT, the baked clock mask tt_mask, K_PAGER).
+// Included from HaloWatch.ino after the shared helpers (TEXT, time_layout, page_dots, K_PAGER).
 
 #define WX_WHITE 0xF9F9F9
 #define WX_LO 0xA2A2A2   // today's low: gray
@@ -49,15 +49,18 @@ static int wx_here;  // which of WX_HERE is "now"
 
 #define WX_SCALE 1.2f  // the screen is 1.2x the mockup (keep in sync with halo.conf and WX2_SCALE in gen_icons.py)
 // Mockup coordinates -> screen, scaled around the screen center; sizes — just times WX_SCALE
-static inline float wsc(float v) {
-  return CX + (v - CX) * WX_SCALE;
+static inline float wsx(float v) {
+  return CX + (v - MOCK_C) * WX_SCALE;
+}
+static inline float wsy(float v) {
+  return CY + (v - MOCK_C) * WX_SCALE;
 }
 // The whole page up by WX_LIFT: from the city to the bottom of the pill it was 12 px below the circle's center (and
 // 29 px above the page dots against 54 px under the clock); now it is centered and the gaps above and below are even
 #define WX_LIFT 12.0f
 // Mockup measurements, board px
-#define WX_CITY_X wsc(234.6f)            // ink center of the city
-#define WX_CITY_Y (wsc(115.4f) - WX_LIFT)  // middle of its letters
+#define WX_CITY_X wsx(234.6f)            // ink center of the city
+#define WX_CITY_Y (wsy(115.4f) - WX_LIFT)  // middle of its letters
 // The row "icon — temperature — high/low" (the user's rules): the temperature's digits are exactly at the screen
 // center, in cells of one width (tabular: 1 or 8 — nothing moves; the degree sign hangs after them, as on the
 // mockup); two lines along the top and the bottom of the digits — the icon of any kind fills the space between them
@@ -66,13 +69,13 @@ static inline float wsc(float v) {
 // sign to the high/low — the gap: around the digits themselves both sides are equal
 #define WX_ROW_GAP (27.0f * WX_SCALE)  // the mockup's gap between its icon and its temperature
 #define WX_ICON_NEAR 0.7f  // the icon side: (gap + degree sign) × 0.7 — the full one looked too far (picked on the board)
-#define WX_NOW_Y (wsc(195.95f) - WX_LIFT)  // middle of the temperature's digits
-#define WX_PILL_X wsc(232.7f)   // the pill: center and size (a capsule; its ends are 15 px from the screen edge)
-#define WX_PILL_Y (wsc(314.45f) - WX_LIFT)
-#define WX_PILL_W (293.2f * WX_SCALE)
+#define WX_NOW_Y (wsy(195.95f) - WX_LIFT)  // middle of the temperature's digits
+#define WX_PILL_X CX            // the pill: center and size (a capsule 16 px from the screen's sides)
+#define WX_PILL_Y (wsy(314.45f) - WX_LIFT)
+#define WX_PILL_W (W - 32.0f)
 #define WX_PILL_H (136.9f * WX_SCALE)
-#define WX_HICON_Y (wsc(299.85f) - WX_LIFT)  // hourly icons: centers
-#define WX_HTIME_Y (wsc(346.1f) - WX_LIFT)   // hourly times: middle of the letters
+#define WX_HICON_Y (wsy(299.85f) - WX_LIFT)  // hourly icons: centers
+#define WX_HTIME_Y (wsy(346.1f) - WX_LIFT)   // hourly times: middle of the letters
 static const float WX_COL[WX_HOURS] = {147.8f, 233.3f, 317.65f};  // hourly columns, mockup px (icons and times share them)
 
 struct WxPage {
@@ -215,11 +218,8 @@ static void wx_text(HaloItem &it, const HaloFont &f, const char *s, float mid, i
 }
 
 static void weather_layout(const HaloView &v) {
-  // Clock along the top edge: the same baked arc as on the gallery, at rest
-  wx_clock.kind = HI_MASK, wx_clock.mask = &tt_mask, wx_clock.color = 0xC6C6C6, wx_clock.on_black = true;
-  wx_clock.on = &halo_black, wx_clock.x = tt_x + tt_mask.w / 2.0f, wx_clock.y = tt_y + tt_mask.h / 2.0f;
-  wx_clock.scale = 1, wx_clock.alpha = tt_mask.bits ? 1 - halo_clamp01(ui_lock * 2) : 0;  // locked — gives way to the lock
-  halo_view_commit(wx_clock, v);
+  // Clock at the top edge: the same as on the gallery, at rest (locked — gives way to the lock)
+  time_layout(wx_clock, v, 1);
   const float p = wx_pg.x;
   for (int i = 0; i < WX_PAGES; i++) {
     // The leaving page: scale 1 -> 0.55 toward the edge it leaves through, dims to 0.5 (as on "Pages")
@@ -227,7 +227,7 @@ static void weather_layout(const HaloView &v) {
     const float k = fabsf(off) < 0.999f ? 1 - 0.5f * f : 0;
     const float pivot = off < 0 ? 0 : W, cx = pivot + (CX + off * W - pivot) * s;
     auto X = [&](float x) { return cx + (x - CX) * s; };
-    auto Y = [&](float y) { return CX + (y - CX) * s; };
+    auto Y = [&](float y) { return CY + (y - CY) * s; };
     WxPage &w = wxp[i];
     const WxDay &d = wx_day(i);
     // City; the current weather icon, the temperature, today's high and low
@@ -262,36 +262,14 @@ static void weather_layout(const HaloView &v) {
     pl.scale = s, pl.color = WX_PILL, pl.alpha = k, pl.on_black = true;
     halo_view_commit(pl, v);
     for (int j = 0; j < WX_HOURS; j++) {
-      image_at(w.hicon[j], *WX_SM[d.hour_kind[j]], X(wsc(WX_COL[j])), Y(WX_HICON_Y), s, k);
-      wx_text(w.htime[j], w_hour, wx_hour[j], wx_mid_hour, 1, X(wsc(WX_COL[j])), Y(WX_HTIME_Y), s, WX_WHITE, k, &pl);
+      image_at(w.hicon[j], *WX_SM[d.hour_kind[j]], X(wsx(WX_COL[j])), Y(WX_HICON_Y), s, k);
+      wx_text(w.htime[j], w_hour, wx_hour[j], wx_mid_hour, 1, X(wsx(WX_COL[j])), Y(WX_HTIME_Y), s, WX_WHITE, k, &pl);
       halo_view_commit(w.hicon[j], v), halo_view_commit(w.htime[j], v);
     }
   }
-  // Page dots along the bottom arc (as on "Pages": 12 px every 20 px on r = 217, the current one — a worm). While the
-  // swipe back is pulled from the bottom, the dots lift a little and the current one stretches up after the finger
-  const float P = halo_nav_pull(), lift = 26 * (1 - expf(-P / 140)), stretch = 30 * (1 - expf(-P / 120));
-  const float R = 217, step = 20 / R, a0 = HALO_PI + step * (WX_PAGES - 1) / 2;
-  for (int i = 0; i < WX_PAGES; i++) {
-    const float a = a0 - i * step;
-    HaloItem &d = wx_dot[i];
-    d.kind = HI_CIRCLE, d.x = CX + R * sinf(a), d.y = CX - R * cosf(a) - lift, d.r = 6, d.scale = 1, d.color = 0xFFFFFF;
-    d.alpha = 0.3f, d.on_black = true;
-    halo_view_commit(d, v);
-  }
-  const float pc = halo_clamp01(p / (WX_PAGES - 1)) * (WX_PAGES - 1);
-  const int i0 = (int)pc;
-  const float fr = pc - i0, head = fminf(1, fr * 2), tail = fmaxf(0, fr * 2 - 1);
-  const float aa = a0 - (i0 + tail) * step, ab = a0 - (i0 + head) * step;
-  const bool pulled = stretch > 0.3f;
-  wx_worm.kind = HI_ARC, wx_worm.x = CX, wx_worm.y = CX - lift, wx_worm.r = R, wx_worm.w = 12, wx_worm.scale = 1;
-  wx_worm.a0 = fminf(aa, ab), wx_worm.a1 = fmaxf(aa, ab) + 0.0001f, wx_worm.color = 0xFFFFFF;
-  wx_worm.alpha = pulled ? 0 : 1, wx_worm.on_black = true;
-  halo_view_commit(wx_worm, v);
-  // Pulled: the current dot becomes a capsule growing upward from its place
-  const float ac = a0 - lroundf(pc) * step, dx = CX + R * sinf(ac), dy = CX - R * cosf(ac) - lift;
-  wx_pull.kind = HI_RRECT, wx_pull.x = dx, wx_pull.y = dy - stretch / 2, wx_pull.w = 12, wx_pull.h = 12 + stretch;
-  wx_pull.r = 6, wx_pull.scale = 1, wx_pull.color = 0xFFFFFF, wx_pull.alpha = pulled ? 1 : 0, wx_pull.on_black = true;
-  halo_view_commit(wx_pull, v);
+  // Page dots at the bottom edge (as on "Pages": the current one — a worm). While the swipe back is pulled from the
+  // bottom, the dots lift a little and the current one stretches up after the finger
+  page_dots(wx_dot, wx_worm, wx_pull, WX_PAGES, p, v);
 }
 
 static void weather_draw() {

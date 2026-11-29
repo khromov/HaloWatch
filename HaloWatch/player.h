@@ -7,9 +7,9 @@
 //   * the row of buttons is a group (ButtonGroup): the pressed one grows by 12 dp, the neighbours give way;
 //   * "pause" flows into "play" (167 ms), "previous" / "next" — the old icon rides off and the new one inflates
 //     (vertices and timing from the Lottie files M3PlayPause / M3Next);
-//   * a title too long for 311 px is a marquee (64 dp/s, a 4 s pause, 96 dp gap, soft edges); a new track — the old
+//   * a title too long for 300 px is a marquee (64 dp/s, a 4 s pause, 96 dp gap, soft edges); a new track — the old
 //     title and artist slide out and fade, the new ones slide in (300 ms);
-//   * the volume button opens the "+/−" screen (fade through), the level is an arc at the left edge (LevelIndicator);
+//   * the volume button opens the "+/−" screen (fade through), the level is a bar at the left edge (LevelIndicator);
 //     the heart turns pink with a bounce.
 //
 // How it is drawn on Halo: plain parts are items (the side capsules, the small buttons, icons, arcs) — they report
@@ -31,12 +31,20 @@
 #define PL_VOL_TRACK 0x332E3C
 #define PL_VOL_BTN 0x4D3D76      // "+/−" on the volume screen
 #define PL_LIKE 0xFF8BCB
-#define PL_TITLE_Y 85.0f
-#define PL_ARTIST_Y 123.0f
-#define PL_TITLE_W 311.0f
+#define PL_TITLE_Y ry(85.0f)
+#define PL_ARTIST_Y ry(123.0f)
+#define PL_TITLE_W 300.0f
+#define PL_ARTIST_W 320.0f
 #define PL_SIDE_H 108.0f
-#define PL_SMALL_Y 367.0f
+#define PL_SMALL_Y ry(367.0f)
+#define PL_SMALL_DX 82.5f        // the small buttons: this far left and right of the middle
+#define PL_VB_UP_Y ry(118.0f)    // the volume screen: "+" and "−"
+#define PL_VB_DN_Y ry(348.0f)
 #define PL_RING_HW 4.0f
+// The volume level at the left edge (LevelIndicator): on the round screen an arc, here a straight bar
+#define PL_VOL_X 10.0f
+#define PL_VOL_LEN 240.0f
+#define PL_VOL_W 10.0f
 
 static int pl_cur, pl_prev;
 static bool pl_playing, pl_active, pl_liked;
@@ -446,14 +454,15 @@ static void pl_volume_set(int v) {
   pl_vol_show.target = 1, pl_vol_hide_in = 2.5f;
 }
 
-// The row's cells (ButtonGroup): widths from the press springs
+// The row's cells (ButtonGroup): widths from the press springs; the whole width of the screen
+#define PL_SIDE_PAD 30.0f  // a side capsule is its cell minus this
 static void pl_cells(float w[3], float x[3]) {
-  w[0] = 153, w[1] = 160, w[2] = 153;
+  w[0] = 104, w[1] = W - 208, w[2] = 104;
   const float gl = pl_grp[0].s.x * 24, gr = pl_grp[2].s.x * 24, gm = pl_grp[1].s.x * 12;
   w[0] += gl, w[1] -= gl;
   w[2] += gr, w[1] -= gr;
   w[1] += 2 * gm, w[0] -= gm, w[2] -= gm;
-  x[0] = w[0] / 2 + 10, x[1] = w[0] + w[1] / 2, x[2] = w[0] + w[1] + w[2] / 2 - 10;
+  x[0] = w[0] / 2 + 4, x[1] = w[0] + w[1] / 2, x[2] = w[0] + w[1] + w[2] / 2 - 4;
 }
 
 // ---------- Build, tick (every frame), update (the finger, only while the screen is up) ----------
@@ -522,7 +531,10 @@ static void player_update(float dt) {
   pl_active = true;
   const bool vs = pl_vol_screen.target > 0.5f;
   if (vs) {  // the volume screen: "+" at the top, "−" at the bottom; a tap elsewhere or 3 s idle — close
-    if (f.pressed) pl_vol_armed = fabsf(f.x0 - CX) < 66 && fabsf(f.y0 - 118) < 54 ? 0 : fabsf(f.x0 - CX) < 66 && fabsf(f.y0 - 348) < 54 ? 1 : -1;
+    if (f.pressed)
+      pl_vol_armed = fabsf(f.x0 - CX) < 66 && fabsf(f.y0 - PL_VB_UP_Y) < 54   ? 0
+                     : fabsf(f.x0 - CX) < 66 && fabsf(f.y0 - PL_VB_DN_Y) < 54 ? 1
+                                                                              : -1;
     if (f.dragging) pl_vol_armed = -1;
     if (f.tap) {
       if (pl_vol_armed >= 0) pl_volume_set(pl_vol + (pl_vol_armed ? -1 : 1)), pl_vol_idle_in = 3;
@@ -536,11 +548,11 @@ static void player_update(float dt) {
   pl_cells(w, x);
   if (f.pressed && !f.owner) {
     pl_armed = pl_small_armed = -1;
-    if (fabsf(f.y0 - CX) < 80)
+    if (fabsf(f.y0 - CY) < 80)
       for (int i = 0; i < 3; i++)
         if (fabsf(f.x0 - x[i]) < w[i] / 2) pl_armed = i;
     for (int i = 0; i < 2; i++)
-      if (fabsf(f.x0 - (i ? 315.5f : 150.5f)) < 50 && fabsf(f.y0 - PL_SMALL_Y) < 38) pl_small_armed = i;
+      if (fabsf(f.x0 - (i ? CX + PL_SMALL_DX : CX - PL_SMALL_DX)) < 50 && fabsf(f.y0 - PL_SMALL_Y) < 38) pl_small_armed = i;
   }
   if (f.dragging) pl_armed = pl_small_armed = -1;
   if (f.tap && pl_armed >= 0) {
@@ -596,24 +608,24 @@ static void player_layout(const HaloView &v) {
   const float f_pl = halo_clamp01(1 - vs / 0.4f), f_vol = halo_clamp01((vs - 0.4f) / 0.6f), pa = f_pl;  // fade through
   float w[3], x[3];
   pl_cells(w, x);
-  // Side buttons: capsules (cell − 48) × 108, primaryDim; their icons — masks of the skip animation
+  // Side buttons: capsules (cell − PL_SIDE_PAD) × 108, primaryDim; their icons — masks of the skip animation
   for (int i = 0; i < 2; i++) {
     const int c = i ? 2 : 0;
     HaloItem &b = pl_side[i];
-    b.kind = HI_RRECT, b.x = x[c], b.y = CX, b.w = w[c] - 48, b.h = PL_SIDE_H, b.r = PL_SIDE_H / 2, b.scale = 1;
+    b.kind = HI_RRECT, b.x = x[c], b.y = CY, b.w = w[c] - PL_SIDE_PAD, b.h = PL_SIDE_H, b.r = PL_SIDE_H / 2, b.scale = 1;
     b.color = PL_PRIMARY_DIM, b.alpha = pa, b.on_black = true;
     halo_view_commit(b, v);
     HaloItem &ic = pl_side_ic[i];
     const float t = pl_skip_t[i];
     ic.kind = HI_MASK, ic.mask = &pl_m_skip[i][t >= 0.5f ? 30 : min(29, (int)(t * 60))];  // [0] — previous (mirrored)
-    ic.x = x[c], ic.y = CX, ic.scale = 1, ic.color = PL_ON_PRIMARY, ic.alpha = pa, ic.on_black = false, ic.on = &b;
+    ic.x = x[c], ic.y = CY, ic.scale = 1, ic.color = PL_ON_PRIMARY, ic.alpha = pa, ic.on_black = false, ic.on = &b;
     halo_view_commit(ic, v);
   }
   // The big button: shapes, ring sectors and caps — once a frame (drawn in player_draw)
   const bool mid = pl_last == 1;
   pl_ring_shape(BK.kb, false, mid ? 152 : 104, 128, s);
   pl_ring_shape(BK.kr, true, mid ? 176 : 128, 152, s);
-  BK.cx = halo_view_x(v, x[1]), BK.cy = halo_view_y(v, CX);
+  BK.cx = halo_view_x(v, x[1]), BK.cy = halo_view_y(v, CY);
   const ShapeK &r = BK.kr, &k = BK.kb;
   const bool pr = r.m > 0.001f;
   BK.rk.hw = PL_RING_HW * s;
@@ -638,12 +650,12 @@ static void player_layout(const HaloView &v) {
   pl_damage(pl_dmg_big, ka > 0.004f ? h | 1 : 1, BK.cx - BK.r_out - 2, BK.cy - BK.r_out - 2, BK.cx + BK.r_out + 2,
             BK.cy + BK.r_out + 2);
   HaloItem &bi = pl_big_ic;  // "play/pause": masks of the morph by tenths
-  bi.kind = HI_MASK, bi.mask = &pl_m_pp[(int)lroundf(halo_clamp01(pl_pp.x) * 10)], bi.x = x[1], bi.y = CX, bi.scale = 1;
+  bi.kind = HI_MASK, bi.mask = &pl_m_pp[(int)lroundf(halo_clamp01(pl_pp.x) * 10)], bi.x = x[1], bi.y = CY, bi.scale = 1;
   bi.color = PL_ON_PRIMARY, bi.alpha = pa, bi.on_black = false, bi.on = nullptr;
   halo_view_commit(bi, v);
   // The small buttons: volume and like (pressed — corners 32 → 16)
   for (int i = 0; i < 2; i++) {
-    const float p = halo_clamp01(pl_small[i].s.x), cx = i ? 315.5f : 150.5f;
+    const float p = halo_clamp01(pl_small[i].s.x), cx = i ? CX + PL_SMALL_DX : CX - PL_SMALL_DX;
     HaloItem &b = pl_sm[i];
     b.kind = HI_RRECT, b.x = cx, b.y = PL_SMALL_Y, b.w = 88, b.h = 64, b.r = 32 + (16 - 32) * p, b.scale = 1;
     b.color = PL_SMALL, b.alpha = pa, b.on_black = true;
@@ -653,20 +665,22 @@ static void player_layout(const HaloView &v) {
              i ? pl_mix_rgb(PL_ON_SURFACE, PL_LIKE, lm) : PL_ON_SURFACE, pa, bounce == 1 ? &b : nullptr);
     halo_view_commit(pl_sm_ic[i], v);
   }
-  // Volume: the arc at the left edge (LevelIndicator, r 223, 142.8°…217.2° from 3 o'clock), with the volume screen too
-  const float va = fmaxf(pl_vol_show.x, f_vol), a0 = (142.8f + 90) * HALO_PI / 180, A = 74.4f * HALO_PI / 180;
-  const float g = 2.25f * HALO_PI / 180, a1 = a0 + A * halo_clamp01(pl_vol_lvl);
-  for (int i = 0; i < 2; i++) {
+  // Volume: a bar at the left edge (LevelIndicator; on the round screen — an arc), filled from the bottom; with the
+  // volume screen too
+  const float va = fmaxf(pl_vol_show.x, f_vol), y_bot = CY + PL_VOL_LEN / 2, g = 3 * DP;
+  const float y_lvl = y_bot - PL_VOL_LEN * halo_clamp01(pl_vol_lvl);
+  for (int i = 0; i < 2; i++) {  // 0 — the filled part, 1 — the rest above it
     HaloItem &it = pl_arc[i];
-    const float from = i ? a1 + g : a0 + g, to = i ? a0 + A - g : a1 - g;
-    it.kind = HI_ARC, it.x = CX, it.y = CX, it.r = 223, it.w = 12, it.scale = 1, it.a0 = from, it.a1 = to;
-    it.color = i ? PL_VOL_TRACK : PL_VOL_FILL, it.alpha = va > 0.01f && to - from > 0.01f ? va : 0, it.on_black = true;
+    const float from = i ? CY - PL_VOL_LEN / 2 : y_lvl, to = i ? y_lvl - g : y_bot;
+    it.kind = HI_RRECT, it.x = PL_VOL_X, it.y = (from + to) / 2, it.w = PL_VOL_W, it.h = to - from, it.r = PL_VOL_W / 2;
+    it.scale = 1, it.color = i ? PL_VOL_TRACK : PL_VOL_FILL, it.on_black = true;
+    it.alpha = va > 0.01f && to - from >= PL_VOL_W ? va : 0;
     halo_view_commit(it, v);
   }
   // The volume screen: "+" at the top, "−" at the bottom, the icon in the middle; grows from 0.92 (fade through)
   const float sc = 0.92f + 0.08f * f_vol;
   for (int i = 0; i < 2; i++) {
-    const float p = halo_clamp01(pl_vbtn[i].s.x), my = CX + ((i ? 348.0f : 118.0f) - CX) * sc;
+    const float p = halo_clamp01(pl_vbtn[i].s.x), my = CY + ((i ? PL_VB_DN_Y : PL_VB_UP_Y) - CY) * sc;
     HaloItem &b = pl_vb[i];
     b.kind = HI_RRECT, b.x = CX, b.y = my, b.w = 120 * sc, b.h = 96 * sc, b.r = (48 + (16 - 48) * p) * sc, b.scale = 1;
     b.color = PL_VOL_BTN, b.alpha = f_vol, b.on_black = true;
@@ -674,14 +688,14 @@ static void player_layout(const HaloView &v) {
     text_mid(pl_vb_ic[i], ic24, i ? "" : "", pl_mid_i, CX, my, sc, PL_PRIMARY, f_vol, sc == 1 ? &b : nullptr);
     halo_view_commit(pl_vb_ic[i], v);
   }
-  text_mid(pl_vol_ic, ic24, "", pl_mid_i, CX, CX, 1.6f * sc, PL_ON_SURFACE, f_vol, nullptr);
+  text_mid(pl_vol_ic, ic24, "", pl_mid_i, CX, CY, 1.6f * sc, PL_ON_SURFACE, f_vol, nullptr);
   halo_view_commit(pl_vol_ic, v);
   // Texts: drawn in player_draw (the marquee is clipped) — their area is redrawn when they change
   uint32_t ht = 2166136261u;
   for (float q : {(float)pl_cur, (float)pl_prev, pl_change_t < 0.45f ? pl_change_t : 9.0f, pl_marquee_x, pa * v.a,
                   v.x, v.y, s})
     ht = pl_mix(ht, q);
-  const float tx0 = halo_view_x(v, CX - 200), tx1 = halo_view_x(v, CX + 200);
+  const float tx0 = halo_view_x(v, 0), tx1 = halo_view_x(v, W - 1);
   pl_damage(pl_dmg_text, pa * v.a > 0.004f ? ht | 1 : 1, tx0, halo_view_y(v, PL_TITLE_Y - 30), tx1,
             halo_view_y(v, PL_ARTIST_Y + 22));
   if (pl_marquee_x > 0 || pl_change_t < 0.45f || pl_playing) halo_subpixel = true;
@@ -712,7 +726,7 @@ static void pl_texts(float alpha) {
   // A new track: the old lines slide out and fade, the new ones slide in (±12.5 % of the width, 300 ms; delays
   // 0 / 60 ms for the title, 30 / 90 ms for the artist)
   for (int line = 0; line < 2; line++) {
-    const float y = line ? PL_ARTIST_Y : PL_TITLE_Y, mid = line ? pl_mid_a : pl_mid_t, wmax = line ? 331 : PL_TITLE_W;
+    const float y = line ? PL_ARTIST_Y : PL_TITLE_Y, mid = line ? pl_mid_a : pl_mid_t, wmax = line ? PL_ARTIST_W : PL_TITLE_W;
     const float d_out = line ? 0.03f : 0, d_in = line ? 0.09f : 0.06f, sh = 0.125f * wmax * pl_change_dir;
     const HaloFont &f = line ? t24 : t_title;
     for (int which = 0; which < 2; which++) {

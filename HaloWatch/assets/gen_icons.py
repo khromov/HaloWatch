@@ -20,7 +20,7 @@ import sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../tools"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools"))
 import halo_assets as ha  # noqa: E402 — the same font rendering as the firmware's assets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -185,7 +185,7 @@ def weather_icon_img(kind, scale):
 # overlap); the sun is a circle (97.6 %). Coordinates are relative to the icon's box center (193.43, 337.03) on the
 # board; every face icon is drawn on the same canvas around that center, so they swap in place.
 FACE_BOX = 54                      # canvas, px (the icon itself is about 48 x 48)
-FACE_SCALE = 1.2                   # the face is drawn 1.2x the mockup (FACE_SCALE in face.h): icons are made that size
+FACE_SCALE = 0.96                  # the face is drawn 0.96x the mockup (FACE_SCALE in face.h): icons are made that size
 FACE_SUN = 0xFCC62E
 FACE_CLOUD = 0xF8F7F9
 FACE_CLOUD_BACK = 0xA9AEB5         # the far cloud of "cloudy"

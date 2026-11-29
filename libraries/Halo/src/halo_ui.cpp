@@ -180,12 +180,12 @@ void halo_finger_update() {
 
 static void finger_commands() {
   halo_command("tap", [](const char *a) {
-    float x = 233, y = 233;
+    float x = HALO_CX, y = HALO_CY;
     sscanf(a, "%f %f", &x, &y);
     syn_start(x, y, x, y, 0.08f);
   });
   halo_command("press", [](const char *a) {
-    float x = 233, y = 233, ms = 800;
+    float x = HALO_CX, y = HALO_CY, ms = 800;
     sscanf(a, "%f %f %f", &x, &y, &ms);
     syn_start(x, y, x, y, ms / 1000);
   });
@@ -197,7 +197,7 @@ static void finger_commands() {
   // Бросок: палец идёт с постоянной скоростью и отпускает на ходу — как настоящий свайп (у drag к концу палец
   // тормозит и отпускает почти без скорости). fling X Y СКОРОСТЬ_PX_С [ПУТЬ_PX] [up|down|left|right]
   halo_command("fling", [](const char *a) {
-    float x = 233, y = 233, v = 1000, len = 120;
+    float x = HALO_CX, y = HALO_CY, v = 1000, len = 120;
     char dir[8] = "down";
     if (sscanf(a, "%f %f %f %f %7s", &x, &y, &v, &len, dir) < 3) return (void)Serial.println("fling X Y px/s [путь] [up|down|left|right]");
     const float dx = !strcmp(dir, "left") ? -len : !strcmp(dir, "right") ? len : 0;
@@ -206,11 +206,12 @@ static void finger_commands() {
   });
   halo_command("swipe", [](const char *a) {
     const bool edge = strstr(a, "edge");
-    float x0 = 233, y0 = 233, x1 = 233, y1 = 233;
-    if (strstr(a, "up")) y0 = edge ? 456 : 360, y1 = edge ? 200 : 110;
-    else if (strstr(a, "down")) y0 = edge ? 10 : 110, y1 = edge ? 300 : 360;
-    else if (strstr(a, "left")) x0 = edge ? 456 : 360, x1 = 110;
-    else if (strstr(a, "right")) x0 = edge ? 10 : 110, x1 = 360;  // от левого края — жест назад
+    // Жест — на 250 px (вбок — на 230), от края — с 10 px от него
+    float x0 = HALO_CX, y0 = HALO_CY, x1 = HALO_CX, y1 = HALO_CY;
+    if (strstr(a, "up")) y0 = edge ? HALO_H - 10 : HALO_H - 100, y1 = y0 - 250;
+    else if (strstr(a, "down")) y0 = edge ? 10 : 100, y1 = y0 + 250;
+    else if (strstr(a, "left")) x0 = edge ? HALO_W - 10 : HALO_W - 70, x1 = x0 - 230;
+    else if (strstr(a, "right")) x0 = edge ? 10 : 70, x1 = x0 + 230;  // от левого края — жест назад
     else return (void)Serial.println("swipe up|down|left|right [edge]");
     syn_start(x0, y0, x1, y1, 0.28f);
   });
@@ -395,11 +396,11 @@ void halo_pager_update(HaloPager &p, float dt, bool enabled) {
   }
   if (!p.drag) halo_spring_run(p.off, K_PAGER, dt);
   // Точки: текущая — белая и чуть больше, остальные — серые; между страницами — плавно
-  const float gap = 14, x0 = 233 - (p.count - 1) * gap / 2;
+  const float gap = 14, x0 = HALO_CX - (p.count - 1) * gap / 2;
   for (int i = 0; i < p.count; i++) {
     HaloItem &d = p.dots[i];
     const float near = halo_clamp01(1 - fabsf(p.off.x - i));
-    d.x = x0 + i * gap, d.y = 448, d.r = 3.5f + 1.0f * near;
+    d.x = x0 + i * gap, d.y = HALO_H - 18, d.r = 3.5f + 1.0f * near;
     const int k = (int)(90 + 165 * near);
     d.color = (k << 16) | (k << 8) | k;
     halo_item_commit(d);

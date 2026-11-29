@@ -44,16 +44,13 @@ static HaloDraw m_draw;
 // ---------- Что изменилось: по пачке — отрезок столбцов ----------
 static int16_t dmg_x0[HALO_BANDS], dmg_x1[HALO_BANDS];  // x1 < x0 — пачка чистая
 static portMUX_TYPE dmg_mux = portMUX_INITIALIZER_UNLOCKED;
-static int16_t chord_x0[HALO_BANDS], chord_x1[HALO_BANDS];  // круг экрана в пачке (чётный — нечётный)
+// Видимая часть экрана в пачке (чётный — нечётный столбец): у прямоугольной панели — вся строка (в скруглённых углах
+// пикселей не видно, но их так мало, что рисовать их дешевле, чем считать)
+static int16_t chord_x0[HALO_BANDS], chord_x1[HALO_BANDS];
 
 static void chords() {
-  const float c = (HALO_W - 1) / 2.0f, R = HALO_W / 2.0f;
   for (int b = 0; b < HALO_BANDS; b++) {
-    const int y = b * HALO_ROWS, rows = min(HALO_ROWS, HALO_H - y);
-    const float dy = (y <= c && y + rows >= c) ? 0 : fminf(fabsf(y - c), fabsf(y + rows - c));
-    const float half = halo_sqrt(fmaxf(0, R * R - dy * dy)) + 2;
-    chord_x0[b] = max(0, (int)(c - half)) & ~1;
-    chord_x1[b] = min(HALO_W - 1, (int)(c + half)) | 1;
+    chord_x0[b] = 0, chord_x1[b] = (HALO_W - 1) | 1;
     dmg_x0[b] = HALO_W, dmg_x1[b] = -1;
   }
 }
@@ -230,7 +227,7 @@ static void helper_task(void *) {
 static uint16_t *volatile shot_buf;
 static volatile bool shot_req, shot_ready, bench_ring_req;
 
-static void render_full(uint16_t *dst, bool swap) {  // dst — 466×466 в PSRAM
+static void render_full(uint16_t *dst, bool swap) {  // dst — HALO_W × HALO_H в PSRAM
   // Пачка — во внутренней памяти, как у настоящего кадра: иначе замер bench врёт (запись в PSRAM медленная)
   static uint16_t *tmp = (uint16_t *)heap_caps_malloc(HALO_ROWS * HALO_W * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!tmp) return;
@@ -488,7 +485,7 @@ static void bench_ring() {
     for (int y = 0; y < HALO_H; y += HALO_ROWS) {
       hb = {tmp, y, min(HALO_ROWS, HALO_H - y), 0, HALO_W - 1, 0, HALO_W};
       const uint32_t c0 = esp_cpu_get_cycle_count();
-      halo_ring(233, 233, 100, 20, v.frac, 0xFF3060, v.track);
+      halo_ring(HALO_CX, HALO_CY, 100, 20, v.frac, 0xFF3060, v.track);
       cyc += esp_cpu_get_cycle_count() - c0;
     }
     LOG("bench ring %s: %.2f ms, %.0f cycles/px\n", v.name, cyc / 240000.0f, cyc / area);
@@ -496,8 +493,8 @@ static void bench_ring() {
   struct R {
     const char *name;
     float x0, y0, x1, y1, r, a;
-  } rs[] = {{"panel 466x466 r120", 0, -100, 466, 366, 120, 1}, {"row 300x62 r31", 83, 200, 383, 262, 31, 1},
-            {"row 300x62 r31 alpha 0.5", 83, 200, 383, 262, 31, 0.5f}};
+  } rs[] = {{"panel 368x448 r120", 0, -100, HALO_W, HALO_H - 100, 120, 1}, {"row 300x62 r31", 34, 200, 334, 262, 31, 1},
+            {"row 300x62 r31 alpha 0.5", 34, 200, 334, 262, 31, 0.5f}};
   for (auto &v : rs) {
     uint32_t cyc = 0;
     for (int y = 0; y < HALO_H; y += HALO_ROWS) {
@@ -506,7 +503,7 @@ static void bench_ring() {
       halo_rrect(v.x0, v.y0, v.x1, v.y1, v.r, 0x202024, v.a);
       cyc += esp_cpu_get_cycle_count() - c0;
     }
-    const float area = (v.x1 - v.x0) * (fminf(v.y1, 466) - fmaxf(v.y0, 0));
+    const float area = (v.x1 - v.x0) * (fminf(v.y1, HALO_H) - fmaxf(v.y0, 0));
     LOG("bench rrect %s: %.2f ms, %.1f cycles/px\n", v.name, cyc / 240000.0f, cyc / area);
   }
   hb = saved;
@@ -564,7 +561,10 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &c) {
   m_draw = draw;
   hc_begin(cfg.name);
   if (hc_safe_mode()) return false;
-  if (!hd_begin(cfg.bus_hz, cfg.buffers, cfg.brightness)) return hc_boot_done(), false;
+  ht_bus_begin();  // расширитель выводов: питание и сброс панели — до дисплея; ревизия платы
+  // SH8601 (V1) — на частоте примеров Waveshare: 80 МГц проверены только на CO5300 (V2)
+  if (ht_rev() == HALO_REV_V1) cfg.bus_hz = min(cfg.bus_hz, (uint32_t)40000000);
+  if (!hd_begin(cfg.bus_hz, cfg.buffers, cfg.brightness, ht_rev() == HALO_REV_V1 ? 0 : 16)) return hc_boot_done(), false;
   hc_stage(4);
   if (cfg.touch) ht_begin();
   pinMode(0, INPUT_PULLUP);  // кнопка BOOT

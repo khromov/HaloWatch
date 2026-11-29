@@ -3,13 +3,14 @@
 Usage / использование:
   python3 tools/halo_music.py HaloWatch [--flash] [--port PORT]
     reads HaloWatch/assets/music.conf (lines: track  file  "Title"  "Artist"), writes build/music/HaloWatch.bin;
-    --flash writes it into the "ffat" partition (0x910000) — the firmware itself is not touched.
+    --flash writes it into the "ffat" partition (0x610000: partition scheme app3M_fat9M_16MB) — the firmware itself is
+    not touched.
     Needs ffmpeg; for --flash — esptool (pip install esptool, or the one from the Arduino ESP32 core).
 
 Звук: ffmpeg → моно 22 050 Гц, срез ниже 120 Гц (маленький динамик их не играет, а запас громкости съедают),
 громкость всех треков к одной (loudnorm: −14 LUFS, пики не выше −1,5 дБ) → IMA ADPCM, 4 бита на отсчёт (блоки
 по 256 байт: 4 байта заголовка — первый отсчёт и шаг, дальше 504 отсчёта, младшая тетрада первой; так пишет
-ffmpeg adpcm_ima_wav). 22 050 Гц × 4 бита = 11 КБ в секунду: 23 МБ раздела — около 35 минут.
+ffmpeg adpcm_ima_wav). 22 050 Гц × 4 бита = 11 КБ в секунду: 9,9 МБ раздела — около 15 минут.
 
 Образ: заголовок 4 КБ — "HWM1", версия, число треков, частота, размер блока, отсчётов в блоке; на каждый трек 128
 байт: смещение от начала раздела, байты, отсчёты, название (56 байт UTF-8), исполнитель (56). Каждый трек — с
@@ -27,7 +28,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RATE, BLOCK = 22050, 256
 SPB = (BLOCK - 4) * 2 + 1  # отсчётов в блоке
-PART_OFFSET, PART_SIZE = 0x910000, 0x16E0000
+PART_OFFSET, PART_SIZE = 0x610000, 0x9E0000  # "ffat" in app3M_fat9M_16MB (16 MB flash of the AMOLED-1.8)
 def find_esptool():
     for name in ("esptool", "esptool.py"):
         if shutil.which(name):
@@ -117,8 +118,9 @@ def main():
     open(path, "wb").write(image)
     print(f"{len(tracks)} треков, {len(image) / 1e6:.1f} МБ → {path}")
     if "--flash" in sys.argv:
-        subprocess.run(find_esptool() + ["--chip", "esp32s3", "--port", find_port(), "--baud", "921600", "write_flash",
-                                         hex(PART_OFFSET), path], check=True)
+        # After writing — a watchdog reset: the usual RTS reset leaves the AMOLED-1.8 in download mode
+        subprocess.run(find_esptool() + ["--chip", "esp32s3", "--port", find_port(), "--baud", "921600", "--after",
+                                         "watchdog-reset", "write_flash", hex(PART_OFFSET), path], check=True)
 
 
 if __name__ == "__main__":

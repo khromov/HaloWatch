@@ -28,13 +28,13 @@
 // Panel brightness (command 0x51) for each step: roughly even steps for the eye (it sees brightness about as a
 // logarithm). The lowest must stay visible: at 6 the panel looked fully off (only BOOT turns the screen off)
 static const uint8_t DP_LEVEL[DP_STEPS + 1] = {24, 34, 48, 66, 90, 118, 150, 180, 255};
-#define DP_W 410.0f  // the pill: 205 dp x 52 dp
+#define DP_W 328.0f  // the pill: as wide as the gallery's cards, 52 dp tall
 #define DP_H 104.0f
-#define DP_BTN 96.0f  // "−" and "+" zones
-#define DP_HEAD_Y 96.0f
-#define DP_LABEL_Y 166.0f
-#define DP_SL_Y 240.0f
-#define DP_HINT_Y 334.0f
+#define DP_BTN 84.0f  // "−" and "+" zones
+#define DP_HEAD_Y ry(96.0f)
+#define DP_LABEL_Y ry(166.0f)
+#define DP_SL_Y ry(240.0f)
+#define DP_HINT_Y ry(334.0f)
 #define DP_PRIMARY 0xA8C7FA  // Wear OS 6 dark scheme
 #define DP_ON_PRIMARY 0x0B2A5C
 #define DP_OUTLINE 0x8E9099
@@ -53,7 +53,7 @@ static float dp_mid_head, dp_mid_label, dp_mid_hint, dp_mid_icon;
 static HaloItem dp_head, dp_label, dp_hint, dp_pill, dp_track, dp_fill, dp_dot[DP_STEPS - 1];
 static HaloItem dp_circle[2], dp_icon[2];
 // The lock
-#define DP_LOCK_Y 15.0f  // the lock's middle: where the time's letters are at the top (radius 219 from the center)
+#define DP_LOCK_Y TT_Y  // the lock's middle: where the time's letters are at the top
 static volatile bool dp_locked;  // settings.h saves it (from loop())
 static HaloSpring dp_lock;       // 0 — unlocked, 1 — locked: the brightness and the lock icon glide between the two
 static HaloSpringK K_DP_LOCK;
@@ -74,7 +74,7 @@ static uint8_t dp_start_level() {  // the first frame's brightness: the slider's
 static void display_build() {
   dp_mid_head = halo_text_mid(t_title, "Display");
   dp_mid_label = halo_text_mid(t20, "Brightness");
-  dp_mid_hint = halo_text_mid(t20, "Press BOOT to turn the screen off");
+  dp_mid_hint = halo_text_mid(t20, "BOOT turns the screen off");
   dp_mid_icon = halo_text_mid(ic32, "");
   halo_ease_make(EASE_SHARP, 0, 0, 0, 1);
   K_DP_POWER = halo_spring(0.25f, 1);
@@ -147,7 +147,7 @@ static void display_update(float dt) {
 static void display_layout(const HaloView &v) {
   text_mid(dp_head, t_title, "Display", dp_mid_head, CX, DP_HEAD_Y, 1, TEXT, 1, &halo_black);
   text_mid(dp_label, t20, "Brightness", dp_mid_label, CX, DP_LABEL_Y, 1, DIM, 1, &halo_black);
-  text_mid(dp_hint, t20, "Press BOOT to turn the screen off", dp_mid_hint, CX, DP_HINT_Y, 1, DIM, 1, &halo_black);
+  text_mid(dp_hint, t20, "BOOT turns the screen off", dp_mid_hint, CX, DP_HINT_Y, 1, DIM, 1, &halo_black);
   dp_head.on_black = dp_label.on_black = dp_hint.on_black = true;
   halo_view_commit(dp_head, v), halo_view_commit(dp_label, v), halo_view_commit(dp_hint, v);
   // The pill and the pressed buttons' circles under the icons

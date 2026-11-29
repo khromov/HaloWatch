@@ -3,30 +3,45 @@
 
 #include "Halo.h"
 
-// Пины платы (схема Waveshare ESP32-S3-Touch-AMOLED-1.75C)
+// Пины платы (Waveshare ESP32-S3-Touch-AMOLED-1.8: схема, BSP и примеры Waveshare; у V1 и V2 выводы одни и те же)
 #define HALO_PIN_SD0 4
 #define HALO_PIN_SD1 5
 #define HALO_PIN_SD2 6
 #define HALO_PIN_SD3 7
-#define HALO_PIN_SCLK 38
+#define HALO_PIN_SCLK 11
 #define HALO_PIN_CS 12
-#define HALO_PIN_RST 1
 #define HALO_PIN_TE 13
 #define HALO_PIN_SDA 15
 #define HALO_PIN_SCL 14
-#define HALO_PIN_TP_INT 11
-#define HALO_PIN_TP_RST 2
+#define HALO_PIN_TP_INT 21
 #define HALO_PIN_BOOT 0
-#define HALO_PIN_IMU_INT1 21  // QMI8658 INT1 (сеть QMI_INT1 на схеме; INT2 не подведён)
-// Звук: I2S к кодеку ES8311 (динамик) и усилитель динамика
+// Звук: I2S к кодеку ES8311 (динамик) и усилитель динамика (NS4150B)
 #define HALO_PIN_MCLK 16
 #define HALO_PIN_BCLK 9
 #define HALO_PIN_LRCK 45
 #define HALO_PIN_DOUT 8
 #define HALO_PIN_PA 46
+// Расширитель выводов TCA9554 (I2C 0x20): сбросы и питание панели — через него. Его INT к ESP32 не подведён — входы
+// (датчик движения, часы, кнопка PWR) только опросом по I2C
+#define HALO_EXIO_LCD_RST 0
+#define HALO_EXIO_LCD_PWR 1
+#define HALO_EXIO_TP_RST 2
+#define HALO_EXIO_RTC_INT 3
+#define HALO_EXIO_PWR_KEY 4  // через инвертор: 1 — нажата
+#define HALO_EXIO_AXP_IRQ 5
+#define HALO_EXIO_IMU_INT1 6  // QMI8658 INT1
+#define HALO_EXIO_SD_CS 7
+
+// ---------- Плата (halo_touch.cpp): шина I2C, расширитель, какая ревизия ----------
+// Две ревизии: V1 — дисплей SH8601 и тач FT3168 (0x38), V2 — дисплей CO5300 (столбцы со сдвигом 16) и тач CST820
+// (0x15). Различаем по тачу: после его сброса отвечает один из адресов
+enum : uint8_t { HALO_REV_UNKNOWN, HALO_REV_V1, HALO_REV_V2 };
+bool ht_bus_begin();  // шина, расширитель: питание панели, сбросы панели и тача; ревизия — по тачу
+uint8_t ht_rev();
+int ht_exio();        // входы расширителя (байт), −1 — не ответил
 
 // ---------- Дисплей (halo_display.cpp) ----------
-bool hd_begin(uint32_t hz, int buffers, uint8_t brightness);
+bool hd_begin(uint32_t hz, int buffers, uint8_t brightness, int x_offset);  // x_offset — сдвиг столбцов панели
 uint16_t *hd_buffer();                       // свободный DMA-буфер (ждёт, если все в очереди)
 void hd_send(int x0, int y, int w, int rows);  // буфер, выданный hd_buffer, — в очередь (не ждёт)
 void hd_wait_idle();                         // всё ушло на дисплей
@@ -52,6 +67,7 @@ void ht_kick();  // прочитать отчёт тача сейчас (его 
 
 // ---------- Сон (halo_power.cpp) ----------
 void hp_frame_end();  // движок, когда кадр уже на экране: уснуть, если просили; «притворяясь» — ждать пробуждения
+void hp_motion_poll(int exio);  // задача тача, раз в 100 мс: входы расширителя — сменился INT1 датчика движения?
 void hu_swallow_touch();  // касание, которое разбудило: не нажатие, пока палец не отпустят (halo_ui.cpp)
 void hf_swallow_boot();   // нажатие BOOT, которое разбудило: не нажатие (halo_frame.cpp)
 
