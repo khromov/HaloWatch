@@ -239,8 +239,9 @@ void hd_panel_setup(bool on);
 // at 60 Hz with its boosters and oscillator running (its TE keeps coming); Sleep In stops them (~0.1 mA, CO5300
 // datasheet). On: Sleep Out (0x11), 5 ms, then the registers again (Sleep Out reloads the extended ones) and Display
 // On; the boosters are up ~120 ms later. Between Sleep In and Sleep Out the panel wants 120 ms either way: a quick
-// off-on waits here (in the frame task, between frames). The picture in the panel's memory stays
-static bool asleep;
+// off-on waits here (in the frame task, between frames). The picture in the panel's memory stays. After Sleep In the
+// panel wants 5 ms before any other command (both datasheets, 10h: its supplies and clocks settle)
+static bool asleep, idle;
 static uint32_t slp_ms;  // when Sleep In or Sleep Out was sent
 
 void hd_set_power(bool on) {
@@ -254,18 +255,28 @@ void hd_set_power(bool on) {
   } else {
     own_cmd(0x28, 0, 0);
     own_cmd(0x10, 0, 0);
+    delay(6);
   }
   asleep = !on, slp_ms = millis();
 }
 
+int hd_mode() {  // for the power report: bit 0 — asleep (hd_set_power), bit 1 — Idle Mode (0x39 sent last, not 0x38)
+  return (asleep ? 1 : 0) | (idle ? 2 : 0);
+}
+
 // ---------- Power lab (halo_powerlab.cpp): raw panel commands, all between frames (the bus is free) ----------
+void hd_te_idle(bool on);
+
 void hd_command(uint8_t cmd, int data) {  // data < 0 — no parameter
+  if ((cmd == 0x38 || cmd == 0x39) && idle != (cmd == 0x39)) idle = cmd == 0x39, hd_te_idle(idle);
   own_cmd(cmd, data >= 0 ? (uint32_t)data : 0, data >= 0 ? 1 : 0);
 }
 
 // The registers hd_begin sets after Sleep Out, again: Sleep Out reloads the panel's extended registers (CO5300
-// datasheet, 11h), a reset all of them. Then brightness, TE and display on (or off)
+// datasheet, 11h), a reset all of them. Then brightness, TE and display on (or off). The panel is then out of Idle
+// Mode as well (seen by its TE: 60 a second again after a Sleep In and Sleep Out in Idle Mode)
 void hd_panel_setup(bool on) {
+  idle = false;
   own_cmd(0xFE, 0x00, 1);
   own_cmd(0xC4, 0x80, 1);
   own_cmd(0x3A, 0x55, 1);
@@ -313,8 +324,10 @@ static void IRAM_ATTR te_isr(void *) {
     if (halo_trace_on) halo_trace_put(TR_TE, now, 0, 0);
     portENTER_CRITICAL_ISR(&te_mux);
     // The period is taken only between adjacent signals: after sleep or a panel pause the "period" would be as long as
-    // the sleep, and the engine would stretch its pass to it (following the scan, it would wait for seconds)
-    if (te_rise && now - te_rise < 25000) te_period = now - te_rise;
+    // the sleep, and the engine would stretch its pass to it (following the scan, it would wait for seconds). Up to
+    // 100 ms: in Idle Mode (Always On) the panel refreshes 15 times a second — 66.7 ms, which a 25 ms limit threw
+    // away, and the engine went on with the 60 Hz period
+    if (te_rise && now - te_rise < 100000) te_period = now - te_rise;
     te_rise = now;
     te_count++;
     portEXIT_CRITICAL_ISR(&te_mux);
@@ -328,6 +341,18 @@ static void IRAM_ATTR te_isr(void *) {
     if (now - te_rise < 2000) te_blank = now - te_rise;
     if (halo_trace_on) halo_trace_put(TR_SCAN, now, 0, 0);
   }
+}
+
+// Into Idle Mode and out of it. Out, the panel refreshes at its normal rate again at once, but the measured period
+// would stay Idle Mode's (66.7 ms) until two more TE have come: the frame that wakes the screen from Always On — a
+// whole screen, sent behind the scan — crawled down the panel for 67 ms instead of 17. So the normal period is kept
+// aside on the way in and put back on the way out
+void hd_te_idle(bool on) {
+  static uint32_t normal;
+  portENTER_CRITICAL(&te_mux);
+  if (on) normal = te_period;
+  else if (normal) te_period = normal;
+  portEXIT_CRITICAL(&te_mux);
 }
 
 // The waiter is recorded before the counter is checked: a signal arriving between the check and the sleep is not lost

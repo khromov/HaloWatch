@@ -58,6 +58,7 @@ uint32_t hd_te_rise();
 uint32_t hd_te_blank();                    // the TE pause: the row scan starts when it ends
 void hd_set_brightness(uint8_t level);       // between frames (called by the engine)
 void hd_set_power(bool on);                  // panel visible / off — also between frames
+int hd_mode();                               // bit 0 — the panel is asleep (hd_set_power), bit 1 — in its Idle Mode
 int hd_buffers();
 // Power lab (halo_powerlab.cpp) — also between frames: any panel command (data < 0 — none), the registers set after
 // Sleep Out / reset again (+ display on or off), the TE interrupt on/off. (Reading panel registers — command 0x03 on

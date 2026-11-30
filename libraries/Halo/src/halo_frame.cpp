@@ -311,9 +311,12 @@ static bool fits_ahead(const int16_t *fx0, const int16_t *fx1, float start, floa
   return true;
 }
 
-// Wait until moment t (us): a long wait — sleep, the remainder — spin
-static void wait_until(uint32_t t) {
+// Wait until moment t (us): a long wait — sleep, the remainder — spin. A wait of more than max_us (the caller's
+// refresh period: no band waits longer for the scan) can only come from a stale or wrapped time, and is not waited
+// for at all
+static void wait_until(uint32_t t, uint32_t max_us) {
   int32_t left = (int32_t)(t - trace_now());
+  if (left > (int32_t)max_us) return;
   if (left > 2500) vTaskDelay(pdMS_TO_TICKS(left / 1000 - 1));
   while ((int32_t)(t - trace_now()) > 0) {
   }
@@ -360,6 +363,7 @@ static void frame_task(void *) {
   // scan will show it and when. Scan s is the one that starts after TE number s
   uint32_t plan_te = hd_te_count() + 1, plan_show = plan_te, show_t = trace_now(), last_show = 0;
   bool plan_chase = false, sticky = false;
+  bool lit = true;  // the panel is on (hd_set_power): while it is off nothing is drawn
   int roomy = 0;  // how many frames in a row, going behind, would easily have made it ahead
   float lead_avg = 16000;  // from computing a frame to showing it, us, on average
   for (;;) {
@@ -375,7 +379,9 @@ static void frame_task(void *) {
       halo_damage_all();
     }
     // Wait for our TE; if it already came while the previous frame was drawing (heavy, behind the scan) — start at once
-    hd_wait_te(plan_te, 50);
+    // The wait is a period and a half, 50 ms at least: in the panel's Idle Mode (Always On) TE comes 15 times a second,
+    // and a fixed 50 ms ran out before every one of them — two ticks per refresh, one of them out of step with the scan
+    hd_wait_te(plan_te, max((uint32_t)50, hd_te_period() * 3 / 2000));
     const uint32_t te = hd_te_count();
     if (!stats.ticks && !report.ticks) hc_stage(6);  // first frame
     stats.ticks++, lab_ticks++;
@@ -388,7 +394,11 @@ static void frame_task(void *) {
       hd_set_brightness(sketch_bright);
     }
     if (bright_req >= 0) hd_set_brightness(bright_req), bright_req = -1;
-    if (power_req >= 0) hd_set_power(power_req), power_req = -1;
+    if (power_req >= 0) {
+      lit = power_req, power_req = -1;
+      hd_set_power(lit);
+      if (lit) halo_damage_all();  // nothing was drawn while it was off: the whole picture again
+    }
     if (idle_req >= 0) hd_command(idle_req ? 0x39 : 0x38), idle_req = -1;
 
     int16_t fx0[HALO_BANDS], fx1[HALO_BANDS];
@@ -398,16 +408,27 @@ static void frame_task(void *) {
     memcpy(fx1, dmg_x1, sizeof(fx1));
     for (int b = 0; b < HALO_BANDS; b++) work |= dmg_x0[b] <= dmg_x1[b], dmg_x0[b] = HALO_W, dmg_x1[b] = -1;
     portEXIT_CRITICAL(&dmg_mux);
+    // The panel is off (asleep): its changes are dropped — switching it on redraws everything. It used to go on
+    // drawing into the sleeping panel's memory: music playing with the screen off kept the CPU at 240 MHz for 17
+    // frames a second that nobody saw
+    if (!lit && work) {
+      work = false;
+      for (int b = 0; b < HALO_BANDS; b++) fx0[b] = HALO_W, fx1[b] = -1;
+    }
     if (work) idle_frames = 0, hf_cpu(true);  // something to draw — full speed before the first band
     else if (++idle_frames == CPU_IDLE_FRAMES) hf_cpu(false);
 
     const uint32_t t0 = trace_now();
     int bands = 0, px = 0;
     // Ahead of the scan or behind it: as the plan decided, but if the frame won't make it ahead — behind (else tearing)
-    const uint32_t te_t = hd_te_rise(), blank = hd_te_blank(), period = hd_te_period() ? hd_te_period() : 16650;
+    // Behind — only while TE is coming (te_per): a panel that is asleep or silent has no scan to follow, and the time
+    // of its last TE is stale. 35.8 minutes after the panel went quiet "now − TE" wrapped, the frame came out as
+    // "behind the scan" and its first band waited for a moment up to 35.8 minutes away, the frame task dead meanwhile
+    const uint32_t te_per = hd_te_period();
+    const uint32_t te_t = hd_te_rise(), blank = hd_te_blank(), period = te_per ? te_per : 16650;
     const float row_us = (float)(period - blank) / HALO_H;
     const uint32_t scan = te_t + blank;  // start of the scan after this TE
-    const bool chase = plan_chase || !fits_ahead(fx0, fx1, t0 - te_t, blank, row_us, 1.15f);
+    const bool chase = te_per && (plan_chase || !fits_ahead(fx0, fx1, t0 - te_t, blank, row_us, 1.15f));
     const bool light = chase && fits_ahead(fx0, fx1, 0, blank, row_us, 1.5f);  // would make it ahead with room to spare
     rec_cur = rec_left > 0 && (frame_new || rec_first) && !rec_over && rec_len[1] + 64 < rec_cap;
     frame_seq++;
@@ -452,7 +473,8 @@ static void frame_task(void *) {
         trace_span(TR_BAND, c0, b);
       }
       band_cost[b] = band_cost[b] * 0.5f + 0.5f * (float)(trace_now() - c0);
-      if (chase) wait_until(scan + (uint32_t)((y + rows) * row_us) + 40);  // the current scan has passed the band
+      // The current scan has passed the band
+      if (chase) wait_until(scan + (uint32_t)((y + rows) * row_us) + 40, period + 1000);
       hd_send(x0, y, w, rows);
       bands++, px += w * rows;
     }
@@ -503,8 +525,8 @@ static void frame_task(void *) {
     plan_show = plan_te + plan_chase;
     // Animation time is the start of the scan that will show the frame. No TE signal (the panel is silent) — the
     // board's clock, as before
-    const uint32_t te_per = hd_te_period(), show_prev = show_t;
-    show_t = te_per ? te_now_t + (plan_show - te_now) * te_per + hd_te_blank() : p0;
+    const uint32_t next_per = hd_te_period(), show_prev = show_t;
+    show_t = next_per ? te_now_t + (plan_show - te_now) * next_per + hd_te_blank() : p0;
     trace_mark(TR_CLOCK, (uint16_t)constrain((int32_t)(show_t - p0), 0, 65535), plan_chase);
     // The finger is taken (the average "compute → show" + 8 ms) before the frame is shown: the step is as even as the
     // frames', and almost always falls between two touch reports (they come every ~10 ms, not in step with the
@@ -552,13 +574,29 @@ static void cmd_shot(const char *) {
   const uint32_t t0 = millis();
   while (!shot_ready && millis() - t0 < 1000) delay(2);
   if (shot_ready) hc_send_image(shot_buf, HALO_W, HALO_H);
+  else shot_req = false, LOG("shot: no frame in 1 s (power frames off?)\n");  // not a second later, into nowhere
+}
+
+// Benchmarks run at full speed whatever the engine's scaling does meanwhile (nothing moving, it has the CPU at 80 MHz:
+// bench read 4.5 ms for a 3.3 ms frame), and leave the clock as they found it. bench_fast returns what bench_back needs
+static uint32_t bench_fast() {
+  const uint32_t was = getCpuFrequencyMhz() | (cpu_scaling ? 1u << 31 : 0);
+  cpu_scaling = false;
+  if (cpu_fast && getCpuFrequencyMhz() != cpu_fast) setCpuFrequencyMhz(cpu_fast);
+  return was;
+}
+
+static void bench_back(uint32_t was) {
+  if (was >> 31) halo_cpu_scaling(true);
+  else if (getCpuFrequencyMhz() != was) setCpuFrequencyMhz(was);
 }
 
 // bench ring — one ring (r 100, thickness 20) into an internal band in several variants: cycles per ring pixel
 static void bench_ring() {
   static uint16_t *tmp = (uint16_t *)heap_caps_malloc(HALO_ROWS * HALO_W * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   const HaloBand saved = hb;
-  const float area = 2 * HALO_PI * 100 * 20;
+  const uint32_t cpu_was = bench_fast();
+  const float area = 2 * HALO_PI * 100 * 20, cyc_ms = getCpuFrequencyMhz() * 1000.0f;  // CPU cycles in a ms
   struct V {
     const char *name;
     float frac;
@@ -572,7 +610,7 @@ static void bench_ring() {
       halo_ring(HALO_CX, HALO_CY, 100, 20, v.frac, 0xFF3060, v.track);
       cyc += esp_cpu_get_cycle_count() - c0;
     }
-    LOG("bench ring %s: %.2f ms, %.0f cycles/px\n", v.name, cyc / 240000.0f, cyc / area);
+    LOG("bench ring %s: %.2f ms, %.0f cycles/px\n", v.name, cyc / cyc_ms, cyc / area);
   }
   struct R {
     const char *name;
@@ -588,8 +626,9 @@ static void bench_ring() {
       cyc += esp_cpu_get_cycle_count() - c0;
     }
     const float area = (v.x1 - v.x0) * (fminf(v.y1, HALO_H) - fmaxf(v.y0, 0));
-    LOG("bench rrect %s: %.2f ms, %.1f cycles/px\n", v.name, cyc / 240000.0f, cyc / area);
+    LOG("bench rrect %s: %.2f ms, %.1f cycles/px\n", v.name, cyc / cyc_ms, cyc / area);
   }
+  bench_back(cpu_was);
   hb = saved;
 }
 
@@ -600,12 +639,15 @@ static void cmd_bench(const char *a) {  // the whole frame on one core, no outpu
     return;
   }
   static uint16_t *dummy;
+  const bool was_paused = vt_paused;
+  const uint32_t cpu_was = bench_fast();
   vt_paused = true;  // the state doesn't change while we measure
   delay(40);
   const uint32_t t0 = trace_now();
   for (int k = 0; k < 5; k++) render_full(dummy, false);
   LOG("bench: full frame on one core %.2f ms\n", (trace_now() - t0) / 5000.0f);
-  vt_paused = false;
+  vt_paused = was_paused;
+  bench_back(cpu_was);
 }
 
 void halo_brightness(uint8_t level) {

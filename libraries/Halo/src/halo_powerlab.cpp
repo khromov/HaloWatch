@@ -12,10 +12,12 @@
 //   power cpu 240|160|80|auto   CPU clock pinned (APB stays at 80 MHz: SPI, I2C, I2S and USB are not affected) / back
 //                               to the engine's own scaling (240 MHz while drawing, 80 MHz still: halo_frame.cpp)
 //   power panel on|off|idle|sleep|deep|cut
-//                               on — normal; off — Display Off 0x28 (what BOOT does); idle — Idle Mode 0x39 (8
-//                               colours); sleep — 0x28 + Sleep In 0x10 (boosters and oscillator stopped, TE stops);
-//                               deep — + Deep Standby 0x4F; cut — + the module's power enable (EXIO1, DSI_PWR_EN) low.
-//                               Back from deep and cut: hardware reset (EXIO0) and the init again, full redraw
+//                               on — normal; off — Display Off 0x28 alone (blank, still scanning); idle — Idle Mode
+//                               0x39 (8 colours, 15 Hz: what Always On uses); sleep — 0x28 + Sleep In 0x10 (boosters
+//                               and oscillator stopped, TE stops: what BOOT's screen off does); deep — + Deep Standby
+//                               0x4F; cut — + the module's power enable (EXIO1, DSI_PWR_EN) low. Back from deep and
+//                               cut: hardware reset (EXIO0) and the init again, full redraw. With the lab's state
+//                               "on", the report shows the state the sketch put the panel in (sleep in, idle mode)
 //   power white [B] | black [B] | fill RGB565 [B] | fill off
 //                               every pixel one colour (the sketch not drawn), panel brightness B (default 255)
 //   power bright N|off          hold the panel brightness at N (0..255) / give it back to the sketch
@@ -94,7 +96,7 @@ static void job_panel() {
   if (to == P_ON) hd_command(halo_display_is_on() ? 0x29 : 0x28);
   if (to == P_OFF) hd_command(0x28);
   if (to == P_IDLE) hd_command(0x39);
-  if (to >= P_SLEEP) hd_command(0x28), hd_command(0x10), slp_in_ms = millis();
+  if (to >= P_SLEEP) hd_command(0x28), hd_command(0x10), delay(6), slp_in_ms = millis();  // 5 ms after Sleep In
   if (to >= P_DEEP) delay(120);  // Sleep In done (boosters off) before the next step
   if (to == P_DEEP) hd_command(0x4F, 0x01);
   if (to == P_CUT) exio_bit(HALO_EXIO_LCD_PWR, 0);
@@ -138,7 +140,7 @@ static void report() {
   float load[2] = {-1, -1};
   for (int c = 0; c < 2; c++) {
     const uint32_t idle = ulTaskGetIdleRunTimeCounterForCore(c);
-    if (t_prev) load[c] = 100 * (1 - (float)(idle - idle_prev[c]) / (float)(t - t_prev));
+    if (t_prev) load[c] = constrain(100 * (1 - (float)(idle - idle_prev[c]) / (float)(t - t_prev)), 0.0f, 100.0f);
     idle_prev[c] = idle;
   }
   const float sec = t_prev ? (t - t_prev) / 1e6f : 0;
@@ -182,7 +184,9 @@ static void report() {
   if (!touch_asleep) ts = !tp || ht_rev() != HALO_REV_V2 ? "on"
                           : !halo_i2c_read(tp, 0xFE, &fe, 1) ? "on (no I2C answer: in its low-power scan)"
                           : fe ? "on, full scan (auto low-power off)" : "on, auto low-power after idle";
-  LOG("power: panel %s, brightness %s%d (sketch %d), screen %s; touch %s; frames %s; audio %s%s\n", PANEL[panel],
+  // The lab's own state, or — when that is "on" — what the sketch did: screen off is Sleep In, Always On Idle Mode
+  const int pm = hd_mode(), shown = panel != P_ON ? panel : pm & 1 ? P_SLEEP : pm & 2 ? P_IDLE : P_ON;
+  LOG("power: panel %s, brightness %s%d (sketch %d), screen %s; touch %s; frames %s; audio %s%s\n", PANEL[shown],
       bright >= 0 ? "held " : "", bright >= 0 ? bright : hf_lab_sketch_bright(), hf_lab_sketch_bright(),
       halo_display_is_on() ? "on" : "off", ts, hf_lab_frames_on() ? "on" : "OFF",
       au < 0 ? "never started" : au ? "running (I2S + codec)" : "off (I2S, codec, ALDO1)", fill >= 0 ? "; fill on" : "");

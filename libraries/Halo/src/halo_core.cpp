@@ -465,7 +465,8 @@ static void cmd_sys(const char *) {
     uint32_t run = st[i].ulRunTimeCounter, was = 0;
     for (int k = 0; k < prev_n; k++)
       if (prev[k].h == st[i].xHandle) was = prev[k].run;
-    const float pct = dt ? 100.0f * (run - was) / dt : 0;
+    // The counters are not read at one instant: a task can come out a little over 100 % (IDLE0 101.6 — "load −2 %")
+    const float pct = dt ? constrain(100.0f * (run - was) / dt, 0.0f, 100.0f) : 0;
     const int core = st[i].xCoreID;
     if (!strncmp(st[i].pcTaskName, "IDLE", 4) && core >= 0 && core < 2) load[core] = 100 - pct;
     Serial.printf("  %-18s %4s %4u %10lu %5.1f\n", st[i].pcTaskName, core > 1 ? "any" : core ? "1" : "0",
