@@ -298,6 +298,30 @@ static void wait_until(uint32_t t) {
 
 static void bench_ring();
 
+// ---------- Power lab (halo_powerlab.cpp): test states of the engine ----------
+static volatile int lab_fill = -1, lab_bright = -1, lab_bright_sent = -1, sketch_bright = 180;
+static volatile bool lab_frames_off;
+static void (*volatile lab_job_fn)();
+static volatile bool lab_job_done;
+static TaskHandle_t frame_handle;
+static volatile uint32_t lab_ticks, lab_drawn;
+
+static void lab_run_job() {
+  void (*const j)() = lab_job_fn;
+  if (!j) return;
+  lab_job_fn = nullptr;
+  j();
+  lab_job_done = true;
+}
+
+static void lab_fill_band() {  // the band in one colour (display byte order)
+  const uint16_t c = __builtin_bswap16((uint16_t)lab_fill);
+  for (int r = 0; r < hb.rows; r++) {
+    uint16_t *p = hb.buf + r * hb.w + (hb.x0 - hb.bx);
+    for (int i = 0, n = hb.x1 - hb.x0 + 1; i < n; i++) p[i] = c;
+  }
+}
+
 static void frame_task(void *) {
   for (auto &c : band_cost) c = 300;
   us_per_px = 4e6f / cfg.bus_hz;
@@ -315,11 +339,30 @@ static void frame_task(void *) {
   int roomy = 0;  // how many frames in a row, going behind, would easily have made it ahead
   float lead_avg = 16000;  // from computing a frame to showing it, us, on average
   for (;;) {
+    if (lab_frames_off) {  // power lab: no frames and no TE interrupts — a wake-up a second (or when asked)
+      hd_te_irq(false);
+      while (lab_frames_off) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        lab_run_job();
+        hp_nap_poll();
+      }
+      hd_te_irq(true);
+      plan_te = hd_te_count() + 1, plan_chase = sticky = false, roomy = 0;
+      halo_damage_all();
+    }
     // Wait for our TE; if it already came while the previous frame was drawing (heavy, behind the scan) — start at once
     hd_wait_te(plan_te, 50);
     const uint32_t te = hd_te_count();
     if (!stats.ticks && !report.ticks) hc_stage(6);  // first frame
-    stats.ticks++;
+    stats.ticks++, lab_ticks++;
+    lab_run_job();
+    if (lab_bright >= 0) {  // power lab holds the brightness; let go — the sketch's again
+      if (lab_bright != lab_bright_sent) lab_bright_sent = lab_bright, hd_set_brightness(lab_bright);
+      bright_req = -1;
+    } else if (lab_bright_sent >= 0) {
+      lab_bright_sent = -1, bright_req = -1;
+      hd_set_brightness(sketch_bright);
+    }
     if (bright_req >= 0) hd_set_brightness(bright_req), bright_req = -1;
     if (power_req >= 0) hd_set_power(power_req), power_req = -1;
 
@@ -352,7 +395,7 @@ static void frame_task(void *) {
       const int y = b * HALO_ROWS, rows = min(HALO_ROWS, HALO_H - y), w = x1 - x0 + 1;
       uint16_t *buf = hd_buffer();
       const uint32_t c0 = trace_now();
-      if (cfg.two_cores && w >= 160) {  // a wide band is halved; the split goes where there is less work
+      if (cfg.two_cores && w >= 160 && lab_fill < 0) {  // a wide band is halved; the split goes where there is less work
         const bool fresh = frame_seq - split_seq[b] <= 3;  // was split in one of the last 3 frames
         int sx = fresh && split[b] > x0 + 32 && split[b] < x1 - 32 ? split[b] : ((x0 + x1) / 2) & ~1;
         job_buf = buf, job_y = y, job_rows = rows, job_x0 = sx, job_x1 = x1, job_bx = x0, job_w = w;
@@ -371,8 +414,12 @@ static void frame_task(void *) {
         split[b] = constrain(sx - step, x0 + 32, x1 - 32) & ~1, split_seq[b] = frame_seq;
       } else {
         hb = {buf, y, rows, x0, x1, x0, w};
-        clear_part();
-        m_draw();
+        if (lab_fill >= 0) {
+          lab_fill_band();
+        } else {
+          clear_part();
+          m_draw();
+        }
         if (rec_cur) rec_band(1);
         trace_span(TR_BAND, c0, b);
       }
@@ -389,7 +436,7 @@ static void frame_task(void *) {
       frame_us = trace_now() - t0;
       missed = (int32_t)(te - plan_te) > 0 ? te - plan_te : 0;  // the frame started later than its TE
       trace_span(TR_FRAME, t0, min(missed, (uint32_t)255) | (chase ? 256 : 0), t0 + frame_us);
-      stats.drawn++, stats.bands += bands, stats.px += px, stats.sum_us += frame_us, stats.missed += missed;
+      stats.drawn++, lab_drawn++, stats.bands += bands, stats.px += px, stats.sum_us += frame_us, stats.missed += missed;
       stats.chased += chase;
       stats.max_us = max(stats.max_us, frame_us);
       // Shown by a different scan than the one its time was computed for: it didn't make it ahead (the previous frame
@@ -415,6 +462,7 @@ static void frame_task(void *) {
     }
     rec_cur = false;
     hp_frame_end();  // the sketch asked to sleep (halo_sleep) — here: the frame is already on screen, the bus is free
+    hp_nap_poll();   // power lab: a nap asked for from the serial port
 
     // The plan for the next frame: start at the nearest TE (already came — at once), the mode — as now. Two frames are
     // never put into one scan: after "behind", an "ahead" frame waits for one more TE
@@ -533,7 +581,37 @@ static void cmd_bench(const char *a) {  // the whole frame on one core, no outpu
 }
 
 void halo_brightness(uint8_t level) {
-  bright_req = level;
+  sketch_bright = level, bright_req = level;
+}
+
+void hf_lab_fill(int rgb565) {
+  lab_fill = rgb565;
+  halo_damage_all();
+}
+void hf_lab_bright(int level) {
+  lab_bright = level;
+}
+void hf_lab_frames(bool on) {
+  lab_frames_off = !on;
+  if (frame_handle) xTaskNotifyGive(frame_handle);
+}
+bool hf_lab_job(void (*job)(), uint32_t timeout_ms) {
+  lab_job_done = false, lab_job_fn = job;
+  if (frame_handle && lab_frames_off) xTaskNotifyGive(frame_handle);
+  for (const uint32_t t0 = millis(); !lab_job_done && millis() - t0 < timeout_ms;) delay(2);
+  return lab_job_done;
+}
+int hf_lab_sketch_bright() {
+  return sketch_bright;
+}
+bool hf_lab_frames_on() {
+  return !lab_frames_off;
+}
+uint32_t hf_lab_ticks() {
+  return lab_ticks;
+}
+uint32_t hf_lab_drawn() {
+  return lab_drawn;
 }
 
 void halo_display_on(bool on) {
@@ -565,6 +643,7 @@ bool halo_boot_click() {
 
 bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &c) {
   cfg = c;
+  sketch_bright = c.brightness;
   m_update = update;
   m_draw = draw;
   hc_begin(cfg.name);
@@ -579,6 +658,7 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &c) {
   hc_stage(5);
   hc_boot_done();
   hu_begin();
+  hl_begin();  // command power (halo_powerlab.cpp)
   half_go = xSemaphoreCreateBinary();
   half_done = xSemaphoreCreateBinary();
   halo_trace_name(TR_FRAME, "frame", 'X');
@@ -602,7 +682,7 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &c) {
   halo_command("redraw", [](const char *) { halo_damage_all(); });
   halo_command("prof", [](const char *) { hp_on = !hp_on; });
   if (cfg.two_cores) xTaskCreatePinnedToCore(helper_task, "halo_helper", 4096, nullptr, 10, nullptr, 0);
-  xTaskCreatePinnedToCore(frame_task, "halo_frames", 6144, nullptr, 5, nullptr, 1);
+  xTaskCreatePinnedToCore(frame_task, "halo_frames", 6144, nullptr, 5, &frame_handle, 1);
   LOG("halo: started, free internal %u KB, psram %u KB\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024,
       heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
   return true;

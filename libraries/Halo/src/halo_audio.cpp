@@ -38,11 +38,43 @@ static uint8_t vol_reg(int v) {  // 0..100 → register 0x32 (as es8311_voice_vo
   return v <= 0 ? 0 : (uint8_t)(v * 256 / 100 - 1);
 }
 
+// ES8311: clocks, 16-bit format, DAC and output powered (the I2S channel must be running: the codec needs MCLK)
+static void es_setup() {
+  // reset and power-on, MCLK from the pin, all clocks on; dividers for MCLK = 256·fs (pre_div 1, ×1, adc/dac div 1,
+  // single speed, LRCK = MCLK/256, BCLK = MCLK/4, OSR 0x10)
+  es_w(0x00, 0x1F), es_w(0x00, 0x00), es_w(0x00, 0x80);
+  es_w(0x01, 0x3F);
+  es_w(0x06, es_r(0x06) & ~0x20);                // BCLK not inverted
+  es_w(0x02, es_r(0x02) & 0x07);                 // pre_div 1, pre_multi ×1
+  es_w(0x03, 0x10), es_w(0x04, 0x10), es_w(0x05, 0x00);
+  es_w(0x06, (es_r(0x06) & 0xE0) | 0x03);        // BCLK = MCLK / 4
+  es_w(0x07, es_r(0x07) & 0xC0), es_w(0x08, 0xFF);  // LRCK = MCLK / 256
+  es_w(0x00, es_r(0x00) & 0xBF);                 // slave
+  es_w(0x09, 0x0C), es_w(0x0A, 0x0C);            // 16 bit in and out
+  es_w(0x0D, 0x01), es_w(0x0E, 0x02), es_w(0x12, 0x00), es_w(0x13, 0x10);  // power: analog, DAC, output
+  es_w(0x1C, 0x6A), es_w(0x37, 0x08);            // no equalizers
+  es_w(0x32, vol_reg(volume));
+}
+
+// ES8311 down to standby (as es8311_suspend in Espressif's driver): DAC muted, analog, DAC and ADC powered down
+static void es_suspend() {
+  es_w(0x32, 0x00), es_w(0x17, 0x00), es_w(0x0E, 0xFF), es_w(0x12, 0x02), es_w(0x14, 0x00);
+  es_w(0x0D, 0xFA), es_w(0x15, 0x00), es_w(0x37, 0x08), es_w(0x45, 0x01);
+}
+
+// Power lab: audio stopped (I2S off, codec in standby) — the task only sleeps
+static volatile bool lab_off;
+
 static void audio_task(void *) {
   static int16_t mono[FRAMES], st[FRAMES * 2];
   bool pa = false;
   int silent = 1 << 30;  // silent samples in a row
   for (;;) {
+    if (lab_off) {
+      if (pa) gpio_set_level((gpio_num_t)HALO_PIN_PA, 0), pa = false;
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
     if (vol_dirty) vol_dirty = false, es_w(0x32, vol_reg(volume));
     const int n = fill_cb ? fill_cb(mono, FRAMES) : 0;
     if (n <= 0) {
@@ -85,20 +117,7 @@ bool halo_audio_begin(HaloAudioFill fill, int sample_rate) {
   sc.gpio_cfg.din = I2S_GPIO_UNUSED;
   i2s_channel_init_std_mode(tx, &sc);
   i2s_channel_enable(tx);
-  // ES8311: reset and power-on, MCLK from the pin, all clocks on; dividers for MCLK = 256·fs (pre_div 1, ×1,
-  // adc/dac div 1, single speed, LRCK = MCLK/256, BCLK = MCLK/4, OSR 0x10)
-  es_w(0x00, 0x1F), es_w(0x00, 0x00), es_w(0x00, 0x80);
-  es_w(0x01, 0x3F);
-  es_w(0x06, es_r(0x06) & ~0x20);                // BCLK not inverted
-  es_w(0x02, es_r(0x02) & 0x07);                 // pre_div 1, pre_multi ×1
-  es_w(0x03, 0x10), es_w(0x04, 0x10), es_w(0x05, 0x00);
-  es_w(0x06, (es_r(0x06) & 0xE0) | 0x03);        // BCLK = MCLK / 4
-  es_w(0x07, es_r(0x07) & 0xC0), es_w(0x08, 0xFF);  // LRCK = MCLK / 256
-  es_w(0x00, es_r(0x00) & 0xBF);                 // slave
-  es_w(0x09, 0x0C), es_w(0x0A, 0x0C);            // 16 bit in and out
-  es_w(0x0D, 0x01), es_w(0x0E, 0x02), es_w(0x12, 0x00), es_w(0x13, 0x10);  // power: analog, DAC, output
-  es_w(0x1C, 0x6A), es_w(0x37, 0x08);            // no equalizers
-  es_w(0x32, vol_reg(volume));
+  es_setup();
   xTaskCreatePinnedToCore(audio_task, "halo_audio", 3072, nullptr, 5, nullptr, 0);
   LOG("audio: ES8311 ok, %d Hz\n", rate);
   return true;
@@ -110,4 +129,20 @@ void halo_audio_volume(int v) {
 
 int halo_audio_get_volume() {
   return volume;
+}
+
+// Power lab: on < 0 — only ask. Returns: −1 — audio never started, 0 — stopped by the lab, 1 — running
+int ha_lab_audio(int on) {
+  if (!tx) return -1;
+  if (on == 0 && !lab_off) {
+    lab_off = true;
+    delay(30);  // the task is out of its write and sleeping
+    es_suspend();
+    i2s_channel_disable(tx);
+  } else if (on > 0 && lab_off) {
+    i2s_channel_enable(tx);
+    es_setup();
+    lab_off = false;
+  }
+  return lab_off ? 0 : 1;
 }

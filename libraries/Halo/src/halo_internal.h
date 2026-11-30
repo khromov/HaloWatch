@@ -39,6 +39,8 @@ enum : uint8_t { HALO_REV_UNKNOWN, HALO_REV_V1, HALO_REV_V2 };
 bool ht_bus_begin();  // bus, expander: panel power, panel and touch resets; the revision — from the touch
 uint8_t ht_rev();
 int ht_exio();        // the expander's inputs (a byte), −1 — did not answer
+struct i2c_master_dev_t;
+i2c_master_dev_t *ht_dev(int which);  // power lab: 0 — touch, 1 — AXP2101, 2 — expander (nullptr — none)
 
 // ---------- Display (halo_display.cpp) ----------
 bool hd_begin(uint32_t hz, int buffers, uint8_t brightness, int x_offset);  // x_offset — the panel's column offset
@@ -54,6 +56,12 @@ uint32_t hd_te_blank();                    // the TE pause: the row scan starts 
 void hd_set_brightness(uint8_t level);       // between frames (called by the engine)
 void hd_set_power(bool on);                  // panel visible / off — also between frames
 int hd_buffers();
+// Power lab (halo_powerlab.cpp) — also between frames: any panel command (data < 0 — none), the registers set after
+// Sleep Out / reset again (+ display on or off), the TE interrupt on/off. (Reading panel registers — command 0x03 on
+// SIO0 3-wire or on SIO1 — returned only zeros on V2: the panel's state is seen by its TE instead)
+void hd_command(uint8_t cmd, int data = -1);
+void hd_panel_setup(bool on);
+void hd_te_irq(bool on);
 void hd_state(int *fly, int *queued, int *free_bufs);  // the output queue — for sys (who is waiting for what)
 void hd_regs(char *out, int n);  // DMA channel and SPI2 registers — for sys (debugging hangs)
 
@@ -71,9 +79,27 @@ void hp_frame_end();  // the engine, once the frame is on screen: sleep if asked
 void hp_motion_poll(int exio);  // the touch task, every 100 ms: the expander's inputs — has the motion INT1 flipped?
 void hu_swallow_touch();  // the touch that woke the board: not a press until the finger is lifted (halo_ui.cpp)
 void hf_swallow_boot();   // the BOOT press that woke the board: not a press (halo_frame.cpp)
+void hp_nap(uint32_t ms);  // power lab: a real light sleep of ms (also on USB), a touch or BOOT ends it earlier
+void hp_nap_poll();        // the frame task: the nap, if asked for
+
+// ---------- Power lab: test states of the frame engine (halo_frame.cpp; halo_powerlab.cpp sets them) ----------
+void hf_lab_fill(int rgb565);     // ≥ 0 — every pixel this colour instead of the sketch's drawing; −1 — off
+void hf_lab_bright(int level);    // ≥ 0 — the panel's brightness, the sketch's requests held back; −1 — the sketch's
+void hf_lab_frames(bool on);      // false — no frames, no update, no TE wake-ups (the frame task wakes once a second)
+bool hf_lab_job(void (*job)(), uint32_t timeout_ms = 2000);  // run in the frame task between frames, wait for it
+int hf_lab_sketch_bright();       // the brightness the sketch asked for last
+bool hf_lab_frames_on();
+uint32_t hf_lab_ticks();          // frame task wake-ups (for the TE / frame rate in the power report)
+uint32_t hf_lab_drawn();          // frames drawn
 
 // ---------- Touch (halo_touch.cpp) ----------
 bool ht_begin();
+
+// ---------- Sound (halo_audio.cpp) ----------
+int ha_lab_audio(int on);  // power lab: 0 — stop (I2S off, codec standby), 1 — run, −1 — ask; −1 back — never started
+
+// ---------- Power lab (halo_powerlab.cpp): command power — what the hardware measures, switchable test states ----------
+void hl_begin();
 
 // ---------- UI (halo_ui.cpp) ----------
 void hu_begin();  // default springs, synthetic finger commands

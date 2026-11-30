@@ -140,6 +140,10 @@ uint8_t ht_rev() {
   return rev;
 }
 
+i2c_master_dev_t *ht_dev(int which) {  // power lab: 0 — touch, 1 — AXP2101, 2 — expander (no probe: a sleeping touch
+  return which == 0 ? dev : which == 1 ? pmu : exio;  // chip would not answer one)
+}
+
 static void touch_task(void *) {
   static uint32_t exio_at;
   for (;;) {

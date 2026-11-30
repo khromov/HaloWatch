@@ -226,12 +226,41 @@ void hd_wait_idle() {
   last_x = -1;  // the first band of the next frame always comes with window commands
 }
 
+static uint8_t cur_bright;  // the last brightness sent (re-sent after a Sleep Out or a reset)
+
 void hd_set_brightness(uint8_t level) {  // the bus is free (between frames)
+  cur_bright = level;
   own_cmd(0x51, level, 1);
 }
 
 void hd_set_power(bool on) {  // 0x28 — the panel goes dark (the picture stays in its memory), 0x29 — visible again
   own_cmd(on ? 0x29 : 0x28, 0, 0);
+}
+
+// ---------- Power lab (halo_powerlab.cpp): raw panel commands, all between frames (the bus is free) ----------
+void hd_command(uint8_t cmd, int data) {  // data < 0 — no parameter
+  own_cmd(cmd, data >= 0 ? (uint32_t)data : 0, data >= 0 ? 1 : 0);
+}
+
+// The registers hd_begin sets after Sleep Out, again: Sleep Out reloads the panel's extended registers (CO5300
+// datasheet, 11h), a reset all of them. Then brightness, TE and display on (or off)
+void hd_panel_setup(bool on) {
+  own_cmd(0xFE, 0x00, 1);
+  own_cmd(0xC4, 0x80, 1);
+  own_cmd(0x3A, 0x55, 1);
+  own_cmd(0x53, 0x20, 1);
+  own_cmd(0x63, 0xFF, 1);
+  own_cmd(0x36, 0x00, 1);
+  own_cmd(0x20, 0, 0);
+  own_cmd(0x51, cur_bright, 1);
+  own_cmd(0x58, 0x00, 1);
+  own_cmd(0x35, 0x00, 1);
+  own_cmd(on ? 0x29 : 0x28, 0, 0);
+}
+
+void hd_te_irq(bool on) {  // the TE interrupt (its 120 edges a second) on or off
+  if (on) gpio_intr_enable((gpio_num_t)HALO_PIN_TE);
+  else gpio_intr_disable((gpio_num_t)HALO_PIN_TE);
 }
 
 int hd_buffers() {
@@ -421,6 +450,8 @@ bool hd_begin(uint32_t hz, int buffers, uint8_t brightness, int x_offset) {
   idf_tx(dev_fast, 0x2C, nullptr, 0, false, SHAPE_CMD0);
   for (int y = 0; y < HALO_H; y += HALO_ROWS)
     idf_tx(dev_fast, 0, bufs[0], min(HALO_ROWS, HALO_H - y) * HALO_W * 2, true, SHAPE_PX);
+
+  cur_bright = brightness;
 
   hc_stage(3);
   // The GDMA channel the driver connected to SPI2, and our own "all sent" interrupt

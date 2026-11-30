@@ -229,6 +229,34 @@ static uint8_t sleep_real() {
   }
 }
 
+// Power lab: a real light sleep of ms, on USB too (the port drops off and comes back), ended early by a touch or BOOT.
+// The screen stays as it is; the sketch's sleep state is not touched
+static volatile uint32_t nap_ms;
+
+void hp_nap(uint32_t ms) {
+  nap_ms = ms;
+}
+
+void hp_nap_poll() {
+  const uint32_t ms = nap_ms;
+  if (!ms) return;
+  nap_ms = 0;
+  delay(30);  // the reply to the command out of the port first
+  const int64_t t0 = esp_timer_get_time();
+  uint8_t w = 0;
+  for (;;) {
+    const int64_t gone = (esp_timer_get_time() - t0) / 1000;
+    if (gone >= ms) break;
+    w = sleep_now(ms - (uint32_t)gone, false);
+    if (w && w != HALO_WAKE_TIMER) break;
+    w = 0;
+  }
+  if (w == HALO_WAKE_TOUCH) hu_swallow_touch();
+  if (w == HALO_WAKE_BOOT) hf_swallow_boot();
+  LOG("power: nap %.1f s, %s\n", (esp_timer_get_time() - t0) / 1e6f, w ? (w == HALO_WAKE_BOOT ? "woke by BOOT" : "woke by touch")
+                                                                         : "timer");
+}
+
 void hp_frame_end() {
   woke = 0;
   if (req) {
