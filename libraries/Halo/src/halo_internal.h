@@ -40,7 +40,10 @@ bool ht_bus_begin();  // bus, expander: panel power, panel and touch resets; the
 uint8_t ht_rev();
 int ht_exio();        // the expander's inputs (a byte), −1 — did not answer
 void ht_touch_setup(bool low_power);  // touch chip settings (after its reset): reports, its own low-power scan
-void ht_touch_low_power(bool on);     // the chip's low-power scan: on while the board sleeps, off when it wakes
+// The chip's low-power scan: on while the board sleeps, off when it wakes (reset — by its reset pin: no touch woke it)
+void ht_touch_low_power(bool on, bool reset = false);
+void ht_pwr_drop();                   // PWR presses from the sleep that is ending do not count
+bool ht_usb_check();                  // from the sleep: USB power has arrived (the battery state is then read anew)
 void ht_pmu_aldo1(bool on);           // the codec's analog supply (halo_audio.cpp)
 struct i2c_master_dev_t;
 i2c_master_dev_t *ht_dev(int which);  // power lab: 0 — touch, 1 — AXP2101, 2 — expander (nullptr — none)

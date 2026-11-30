@@ -60,8 +60,8 @@ static bool pmu_update(uint8_t r, uint8_t clear, uint8_t set) {  // these bits o
   return reg_write(pmu, r, v) || reg_write(pmu, r, v);
 }
 
-static void battery_poll() {
-  if (!pmu || (batt.ok && millis() - batt_at < 2000)) return;
+static void battery_poll(bool now = false) {
+  if (!pmu || (!now && batt.ok && millis() - batt_at < 2000)) return;
   batt_at = millis();
   // A read failed — the state stays as it was until the next poll: 2 s of "no battery, no USB" could put a watch on
   // USB into a real sleep (halo_power.cpp), and its port would be gone
@@ -82,6 +82,19 @@ HaloBattery halo_battery() {
   const HaloBattery b = batt;
   portEXIT_CRITICAL(&batt_mux);
   return b;
+}
+
+// The sleep (halo_power.cpp), between its short wake-ups: has USB power arrived? The touch task, which reads the power
+// chip, does not get to run then. Both status bytes in one read; USB is there — the whole battery state anew, so that
+// the frame task sees it at once
+bool ht_usb_check() {
+  if (!pmu) return false;
+  uint8_t r = 0x00, s[2] = {};
+  ht_bus_lock();
+  const bool usb = i2c_master_transmit_receive(pmu, &r, 1, s, 2, 20) == ESP_OK && (s[0] & 0x20) && !(s[1] & 0x08);
+  if (usb) battery_poll(true);
+  ht_bus_unlock();
+  return usb;
 }
 static TaskHandle_t task;
 static DRAM_ATTR volatile uint32_t irq_us;
@@ -120,14 +133,26 @@ static void release(const char *why) {
   reports = 0;
 }
 
-// PWR button: the power chip's flags — every 100 ms (from the touch task: it wakes up at least every 60 ms)
+// PWR button: the power chip's flags — every 100 ms (from the touch task: it wakes up at least every 60 ms). A press
+// while the board sleeps does not count (PWR does not wake it): the chip keeps the flag, and the first read after a
+// wake-up — up to a minute later — would lock a watch that has only just been woken. The flags from the sleep
+// (halo_asleep) and the first ones read after it (pwr_drop) are cleared and not reported
+static volatile bool pwr_drop;
+
+void ht_pwr_drop() {
+  pwr_drop = true;
+}
+
 static void pmu_poll() {
   if (!pmu || millis() - pmu_at < 100) return;
   pmu_at = millis();
   uint8_t reg = 0x49, st = 0;
-  if (i2c_master_transmit_receive(pmu, &reg, 1, &st, 1, 20) != ESP_OK || !(st &= 0x0C)) return;
+  if (i2c_master_transmit_receive(pmu, &reg, 1, &st, 1, 20) != ESP_OK) return;
+  const bool drop = __atomic_exchange_n(&pwr_drop, false, __ATOMIC_RELAXED) || halo_asleep();
+  if (!(st &= 0x0C)) return;
   const uint8_t clr[2] = {0x49, st};
   i2c_master_transmit(pmu, clr, 2, 20);
+  if (drop) return (void)LOG("pwr: pressed while asleep — ignored\n");
   const uint8_t ev = (st & 0x08 ? HALO_PWR_CLICK : 0) | (st & 0x04 ? HALO_PWR_LONG : 0);
   __atomic_fetch_or(&pwr_ev, ev, __ATOMIC_RELAXED);
   LOG("pwr:%s%s\n", ev & HALO_PWR_CLICK ? " click" : "", ev & HALO_PWR_LONG ? " long" : "");
@@ -156,10 +181,39 @@ i2c_master_dev_t *ht_dev(int which) {  // power lab: 0 — touch, 1 — AXP2101,
 }
 
 static volatile int8_t lp_want = -1;  // touch chip 0xFE to write after the next report (−1 — nothing pending)
+static volatile bool lp_asleep;       // the board sleeps: the chip stays in its low-power scan
+static volatile bool tp_reset;        // asked to bring the chip out of that scan by its reset pin
+static bool touch_settings(bool low_power);
+
+// The chip out of its low-power scan with no touch to wake it: only its reset pin does that (in that scan it does not
+// answer I2C). As at start (ht_bus_begin): EXIO2 low for 20 ms, 150 ms to come up, then its settings again. The board
+// must not fall asleep for real with the chip held in reset — it could not wake by touch: not started if it sleeps
+// again already, and held awake (halo_stay_awake) until done
+static void touch_wake_reset() {
+  uint8_t r = 0x01, out = 0;
+  ht_bus_lock();
+  const bool go = !lp_asleep && i2c_master_transmit_receive(exio, &r, 1, &out, 1, 20) == ESP_OK;
+  if (go) halo_stay_awake(true);
+  const bool low = go && reg_write(exio, 0x01, out & ~(1 << HALO_EXIO_TP_RST));
+  ht_bus_unlock();
+  if (low) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+    ht_bus_lock();
+    for (int i = 0; i < 5 && !reg_write(exio, 0x01, out | 1 << HALO_EXIO_TP_RST); i++) vTaskDelay(2);
+    ht_bus_unlock();
+    vTaskDelay(pdMS_TO_TICKS(150));
+    ht_bus_lock();
+    const bool lp = lp_asleep;  // asleep again meanwhile — then its low-power scan, as the sleep wanted
+    if (touch_settings(lp) && !lp) lp_want = -1;
+    ht_bus_unlock();
+  }
+  if (go) halo_stay_awake(false);
+}
 
 static void touch_task(void *) {
   static uint32_t exio_at;
   for (;;) {
+    if (tp_reset) tp_reset = false, touch_wake_reset();
     ht_bus_lock();
     pmu_poll();
     battery_poll();
@@ -169,6 +223,7 @@ static void touch_task(void *) {
       if (hist_n) release("timeout");
       continue;
     }
+    if (tp_reset) continue;  // the reset first: until it, the chip would not answer
     const uint32_t t = irq_us;
     static const uint8_t reg = 0x02;
     uint8_t b[5] = {};
@@ -176,18 +231,20 @@ static void touch_task(void *) {
     const bool ok = i2c_master_transmit_receive(dev, &reg, 1, b, sizeof(b), 20) == ESP_OK;
     ht_bus_unlock();
     if (!ok) continue;
+    // A pending setting: the chip has answered, so it is awake — whatever the report says. (It used to be written only
+    // with a finger down: after a quick tap the one report read was the lift, and the setting stayed unwritten)
+    const int8_t lp = lp_want;
+    if (lp >= 0) {
+      ht_bus_lock();
+      if (reg_write(dev, 0xFE, (uint8_t)lp)) lp_want = -1;
+      ht_bus_unlock();
+    }
     const int n = b[0] & 0x0F;
     if (!n || n > 2 || (rev == HALO_REV_V1 && (b[1] >> 6) == 1)) {  // nobody, or (FT3168) a "lifted" event
       release("lift");
       continue;
     }
     const int x = (b[1] & 0x0F) << 8 | b[2], y = (b[3] & 0x0F) << 8 | b[4];
-    const int8_t lp = lp_want;
-    if (lp >= 0) {  // a pending setting: the chip is awake now
-      ht_bus_lock();
-      if (reg_write(dev, 0xFE, (uint8_t)lp)) lp_want = -1;
-      ht_bus_unlock();
-    }
     const HaloTouchSample s = {(int16_t)constrain(x, 0, HALO_W - 1), (int16_t)constrain(y, 0, HALO_H - 1), t};
     portENTER_CRITICAL(&hist_mux);
     hist_head = (hist_head + 1) % HIST;
@@ -200,7 +257,10 @@ static void touch_task(void *) {
   }
 }
 
-void ht_kick() {  // read a report now (its interrupt may have been missed: halo_power.cpp turns it off in sleep)
+// Read a report now (its interrupt may have been missed: halo_power.cpp turns it off in sleep). The report's time is
+// now as well: the interrupt's own is from before the sleep
+void ht_kick() {
+  irq_us = (uint32_t)esp_timer_get_time();
   if (task) xTaskNotifyGive(task);
 }
 
@@ -301,26 +361,35 @@ bool ht_bus_begin() {
 // after 60 ms). CST820: low_power — its own low-power scan after 2 s without a touch (0xF9 = 2 s, 0xFE = 0; the chip
 // comes out of reset with 0xFE = 1, never). It then scans slowly and does not answer I2C until touched; the touch that
 // wakes it still raises INT (the task reads only on INT). FT3168 (V1, untested): left as it comes
+static bool touch_settings(bool low_power) {  // the bus is held; true — all of them were taken
+  if (rev == HALO_REV_V1) return reg_write(dev, 0xA4, 0x01);
+  const bool a = reg_write(dev, 0xFA, 0x40), b = reg_write(dev, 0xF9, 0x02);
+  return reg_write(dev, 0xFE, low_power ? 0x00 : 0x01) && a && b;
+}
+
 void ht_touch_setup(bool low_power) {
   if (!dev) return;
-  if (rev == HALO_REV_V1) {
-    halo_i2c_write(dev, 0xA4, 0x01);
-    return;
-  }
-  halo_i2c_write(dev, 0xFA, 0x40);
-  halo_i2c_write(dev, 0xF9, 0x02);
-  halo_i2c_write(dev, 0xFE, low_power ? 0x00 : 0x01);
+  ht_bus_lock();
+  touch_settings(low_power);
+  ht_bus_unlock();
 }
 
 // The low-power scan only while the board sleeps (halo_power.cpp): in it the chip notices a touch late, and a light,
 // quick swipe was sometimes missed — while the screen is in use it scans at full rate. Switching it on: the chip is
-// scanning at full rate and answers at once. Off: in its low-power scan it does not answer I2C, so it is written after
-// the next report the task reads (the chip is awake then: it has just seen a touch)
-
-void ht_touch_low_power(bool on) {
+// scanning at full rate and answers at once. Off: in its low-power scan it does not answer I2C. Woken by a touch, the
+// chip is awake: the task reads a report now and writes the setting after it. Woken by anything else (reset = true:
+// BOOT, motion, the wake command), no report would come and the chip stayed in its low-power scan with the screen in
+// use, until the first touch: it is brought out by its reset pin (touch_wake_reset, in the touch task — 170 ms)
+void ht_touch_low_power(bool on, bool reset) {
   if (!dev || rev != HALO_REV_V2) return;
-  if (on) lp_want = -1, halo_i2c_write(dev, 0xFE, 0x00);
-  else lp_want = 0x01;
+  lp_asleep = on;
+  if (on) {
+    lp_want = -1, tp_reset = false;
+    halo_i2c_write(dev, 0xFE, 0x00);
+  } else {
+    lp_want = 0x01, tp_reset = reset;
+    ht_kick();
+  }
 }
 
 // AXP2101 ALDO1 (A3V3: the codec's analog supply and the mic) — on only while sound runs (halo_audio.cpp)

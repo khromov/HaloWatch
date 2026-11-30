@@ -14,7 +14,8 @@
 // (power.h) sets the panel's brightness itself (pw_bright) and keeps the panel lit at zero (pw_keep_lit). Command
 // boot — the same press from the serial port.
 //
-// The lock (PWR, anywhere): a click locks — touches stop working (halo_touch_on: no taps, swipes or gestures) and the
+// The lock (PWR, on any screen — but not in Always On or with the screen off: power.h drops the press there): a
+// click locks — touches stop working (halo_touch_on: no taps, swipes or gestures) and the
 // brightness glides down to the slider's lowest step; a long press (~1.5 s, the power chip decides; holding 6–10 s
 // powers the board off in hardware) unlocks — the brightness glides back to the slider's value. While locked, a small
 // lock sits at the very top, where the Weather screen and the gallery show the time (that time gives way to it, ui_lock):

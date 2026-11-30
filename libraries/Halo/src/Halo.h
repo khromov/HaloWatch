@@ -70,7 +70,8 @@ bool halo_boot_click();  // BOOT (GPIO0) pressed — in this frame, once per pre
 // The PWR button — read by the AXP2101 power chip (polled every 100 ms): what happened since the last call — HALO_PWR_*
 // bits. A short press — after release; a long one — after ~1.5 s, while it is still held (hold 6–10 s and the board
 // powers off in hardware). The pwr and pwr long commands — the same from the port. Needs touch (cfg.touch): the chip
-// is on its bus
+// is on its bus. Presses while the board sleeps (halo_sleep, really or "pretending") are not reported: PWR does not
+// wake it, and the chip would hand them over only after the wake-up
 enum : uint8_t { HALO_PWR_CLICK = 1, HALO_PWR_LONG = 2 };
 uint8_t halo_pwr_event();
 // Battery — from the same power chip, every 2 s (from any task; the battery command — to the log)
@@ -119,7 +120,8 @@ bool halo_finger_blocked();
 // by itself. Woken by a touch (it presses nothing until the finger is lifted), BOOT (not counted as a press either),
 // motion (if halo_motion_begin) and a timer (ms > 0). The next update sees halo_woke(). On USB power the board by
 // default does not really sleep (after sleep the port goes quiet, a sleeping board can't be flashed), it only
-// "pretends": the same wake-ups, the same halo_woke(), frames go on as usual.
+// "pretends": the same wake-ups, the same halo_woke(), frames go on as usual. USB plugged in while it really sleeps
+// is noticed within about a second (with the motion sensor on: between its polls), and it "pretends" from then on.
 // The PWR button does not wake it: its signal does not reach the ESP32 (only the IO expander). Time during sleep is
 // counted by the fast RC oscillator ÷ 256: ~0.03 % (the default, the slow one, ran 0.5 % fast)
 enum : uint8_t { HALO_WAKE_TOUCH = 1, HALO_WAKE_BOOT, HALO_WAKE_MOTION, HALO_WAKE_TIMER };

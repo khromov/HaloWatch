@@ -216,13 +216,21 @@ static uint8_t sleep_now(uint32_t ms, bool motion) {
 }
 
 // Asleep for real until a wake-up the sketch should see. Motion that is not new (the board still moving since it
-// was put to sleep) — 300 ms deaf to motion, then listen again: ~3 short wake-ups a second while it is carried
+// was put to sleep) — 300 ms deaf to motion, then listen again: ~3 short wake-ups a second while it is carried.
+// WAKE_USB is not a wake-up: USB power has arrived. Nothing else would notice (the touch task, which reads the power
+// chip, does not run in sleep) and the port stayed dead until something woke the board. So once a second, between the
+// short wake-ups, the power chip is asked (one read), and on USB the board goes on staying up instead (hp_frame_end)
+#define WAKE_USB 0xFF
 static uint8_t sleep_real() {
-  static int64_t deaf_until;
+  static int64_t deaf_until, usb_at;
   int quiet = 0;
   for (;;) {
     const int64_t now = esp_timer_get_time(), gone_ms = (now - asleep_at_us) / 1000;
     if (sleep_ms && gone_ms >= sleep_ms) return HALO_WAKE_TIMER;
+    if (!on_usb_ok && now - usb_at >= 1000000) {
+      usb_at = now;
+      if (ht_usb_check()) return WAKE_USB;
+    }
     uint32_t ms = sleep_ms ? (uint32_t)(sleep_ms - gone_ms) : 0;
     const bool deaf = now < deaf_until;
     if (deaf) {
@@ -292,6 +300,7 @@ void hp_frame_end() {
   if (boot_up) boot_armed = true;
   if (!finger) touch_armed = true;
   uint8_t w = 0;
+  bool real = false;  // it was a real sleep that ended
   if (sleep_ms && gone_ms >= sleep_ms) w = HALO_WAKE_TIMER;
   else if (boot_armed && !boot_up) w = HALO_WAKE_BOOT;
   else if ((touch_armed && finger) || wake_now) w = HALO_WAKE_TOUCH;
@@ -305,15 +314,27 @@ void hp_frame_end() {
     if (!holds && (!usb || on_usb_ok) && boot_up && !finger) {
       hf_cpu(false);
       w = sleep_real();
-      LOG("sleep: %.1f s, woke by %s\n", (esp_timer_get_time() - asleep_at_us) / 1e6f, wake_name(w));
+      if (w == WAKE_USB) {
+        w = 0;
+        LOG("sleep: %.1f s, USB power arrived — staying up from here\n", (esp_timer_get_time() - asleep_at_us) / 1e6f);
+      } else {
+        real = true;
+        LOG("sleep: %.1f s, woke by %s\n", (esp_timer_get_time() - asleep_at_us) / 1e6f, wake_name(w));
+      }
     } else if (usb && !on_usb_ok && !told_usb) {
       told_usb = true;
       LOG("sleep: on USB power — staying up (80 MHz once still), waking the same way (halo_sleep_on_usb to really sleep)\n");
     }
   }
   if (!w) return;
+  // A finger woke it (after a real sleep its report may still be on its way; staying up, it is there): that touch is
+  // not a press, and the touch chip is awake. The wake command is "a touch" with no finger: nothing to swallow (a tap
+  // sent right after it must work). And with no finger the chip is still in its low-power scan: its reset pin — but
+  // not on a timer: Always On wakes once a minute only to sleep on
+  const bool touched = w == HALO_WAKE_TOUCH && (real || finger);
+  ht_pwr_drop();  // a PWR press during the sleep is not a press either (before "asleep" goes: no gap for the poll)
   asleep = false, woke = w;
-  ht_touch_low_power(false);
-  if (w == HALO_WAKE_TOUCH) hu_swallow_touch();
+  ht_touch_low_power(false, !touched && w != HALO_WAKE_TIMER);
+  if (touched) hu_swallow_touch();
   if (w == HALO_WAKE_BOOT) hf_swallow_boot();
 }

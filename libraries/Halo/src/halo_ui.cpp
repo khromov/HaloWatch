@@ -127,10 +127,16 @@ static bool finger_now(float *x, float *y, float *vx, float *vy) {
 
 static volatile bool touch_on = true;
 static bool raw_was, touch_blocked;
-static bool swallow;  // a touch woke the board (halo_power.cpp): not a press until the finger is lifted
+// A touch woke the board (halo_power.cpp): not a press until the finger is lifted. 1 — the finger has yet to show up:
+// after a real sleep its first report is still being read over I2C when the first frame runs, and "no finger" there
+// was taken for "lifted" — the same touch then came through as a press a frame later. 2 — seen, until it lifts. If it
+// never shows up (a tap shorter than the wake-up), it is forgotten after SWALLOW_US
+#define SWALLOW_US 250000
+static uint8_t swallow;
+static uint32_t swallow_at;
 
 void hu_swallow_touch() {
-  swallow = true;
+  swallow_at = (uint32_t)esp_timer_get_time(), swallow = 1;
 }
 
 void halo_touch_on(bool on) {
@@ -152,7 +158,8 @@ void halo_finger_update() {
   float x, y, vx, vy;
   // A dark screen and disabled touches (lock) don't see the finger; a touch while they are disabled — flag it
   const bool raw = finger_now(&x, &y, &vx, &vy);
-  if (!raw) swallow = false;
+  if (raw && swallow) swallow = 2;
+  else if (swallow == 2 || (swallow && (uint32_t)esp_timer_get_time() - swallow_at > SWALLOW_US)) swallow = 0;
   const bool down = raw && !swallow && halo_display_is_on() && touch_on;
   if (raw && !raw_was && !touch_on) touch_blocked = true;
   raw_was = raw;
@@ -174,7 +181,9 @@ void halo_finger_update() {
       f.horiz = fabsf(x - f.x0) > fabsf(y - f.y0);
     }
   }
-  if (f.released && !f.dragging && halo_ms() - f.t0 < 400) f.tap = true;
+  // A tap is a finger really lifted (!raw): a lock (PWR) or the screen going off with the finger still down also
+  // "releases" it, and that opened the card under it
+  if (f.released && !raw && !f.dragging && halo_ms() - f.t0 < 400) f.tap = true;
   if (!down && !f.released) f.owner = nullptr;
   f.down = down;
 }

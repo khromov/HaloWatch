@@ -63,6 +63,9 @@ static void power_tick(float dt) {
   const HaloFinger &f = halo_finger;
   const int64_t now = esp_timer_get_time();
   const bool moved = halo_motion_count() != pw_motion;
+  // PWR in Always On or with the screen off does nothing: it does not wake the watch, and a lock taken there showed
+  // only after the wake-up (Halo drops the presses from its sleep; the frames between two sleeps are dropped here)
+  if (pw_mode == PW_AOD || pw_mode == PW_DARK) halo_pwr_event();
   if (f.down || moved) pw_active_us = now;  // touched or moved — not idle
   pw_motion = halo_motion_count();
   if (pl_playing != pw_held) pw_held = pl_playing, halo_stay_awake(pw_held);
@@ -79,6 +82,9 @@ static void power_tick(float dt) {
       // in a hand, moves the board as well — the dark fade is not cancelled by that)
       if (f.down || boot || (pw_to_aod && moved)) {
         pw_mode = PW_ACTIVE, pw_keep_lit = false, dp_power.target = 1, pw_active_us = now;
+        // BOOT again in the very frame after display.h switched the panel off at zero (two presses ~260 ms apart):
+        // the watch was left awake with a dark panel that took no touches
+        if (!halo_display_is_on()) halo_display_on(true);
       } else if (dp_power.x < 0.01f) {
         if (pw_to_aod) {
           pw_mode = PW_AOD, pw_k = 0, pw_bright = 0;
@@ -96,6 +102,10 @@ static void power_tick(float dt) {
         pw_wake(w);
       } else {
         if (w == HALO_WAKE_TIMER) fc_check = true;  // a new minute: face_tick sets the digits
+        if (pw_idle_on != pw_idle_mode) {  // aod idle on|off while in Always On: now, not at the next Always On
+          pw_idle_on = pw_idle_mode, halo_display_idle(pw_idle_on);
+          pw_bright = (int)lroundf((pw_idle_on ? PW_IDLE_BRIGHT : PW_AOD_BRIGHT) * pw_k);
+        }
         if (pw_k < 1) {  // Always On comes up in 0.4 s, then sleep until the next minute
           pw_k = fminf(1, pw_k + dt / 0.4f), pw_bright = (int)lroundf((pw_idle_on ? PW_IDLE_BRIGHT : PW_AOD_BRIGHT) * pw_k);
         } else if (!halo_asleep()) {
