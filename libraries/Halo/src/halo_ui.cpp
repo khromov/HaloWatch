@@ -61,7 +61,8 @@ static struct {
 static uint32_t syn_us;
 
 static void syn_start(float x0, float y0, float x1, float y1, float dur, bool lin = false) {
-  syn_arg[0] = x0, syn_arg[1] = y0, syn_arg[2] = x1, syn_arg[3] = y1, syn_arg[4] = dur;
+  // Not shorter than 1 ms (one frame with the finger down): press X Y 0 divided 0 by 0 — the finger was at NaN, NaN
+  syn_arg[0] = x0, syn_arg[1] = y0, syn_arg[2] = x1, syn_arg[3] = y1, syn_arg[4] = fmaxf(dur, 0.001f);
   syn_lin_req = lin;
   syn_req = true;
 }
@@ -209,7 +210,9 @@ static void finger_commands() {
   halo_command("fling", [](const char *a) {
     float x = HALO_CX, y = HALO_CY, v = 1000, len = 120;
     char dir[8] = "down";
-    if (sscanf(a, "%f %f %f %f %7s", &x, &y, &v, &len, dir) < 3) return (void)Serial.println("fling X Y px/s [travel] [up|down|left|right]");
+    const int n = sscanf(a, "%f %f %f %f %7s", &x, &y, &v, &len, dir);
+    if (n < 3) return (void)Serial.println("fling X Y px/s [travel] [up|down|left|right]");
+    if (n == 3) sscanf(a, "%*f %*f %*f %7s", dir);  // no travel: the direction comes fourth (it was taken as "down")
     const float dx = !strcmp(dir, "left") ? -len : !strcmp(dir, "right") ? len : 0;
     const float dy = !strcmp(dir, "up") ? -len : !strcmp(dir, "down") ? len : 0;
     syn_start(x, y, x + dx, y + dy, len / fmaxf(v, 1), true);

@@ -85,6 +85,7 @@ struct WxPage {
 };
 static WxPage wxp[WX_PAGES];
 static char wx_hour[WX_HOURS][8];  // "7AM" ... — the same on every page
+static int wx_hour_at = -1;        // the hour they were made for
 static HaloItem wx_clock, wx_dot[WX_PAGES], wx_worm, wx_pull;
 static HaloSpring wx_pg;  // page (fractional while paging)
 static float wx_g0, wx_mid_city, wx_mid_hl, wx_mid_hour;
@@ -96,7 +97,23 @@ static const WxDay &wx_day(int page) {
   return page == 0 ? WX_HERE[wx_here] : WX_AWAY[page - 1];
 }
 
-// Strings of all pages; hours — this one and the next two, as on the mockup: "7AM" (12 hours, as everywhere)
+// Hours — this one and the next two, as on the mockup: "7AM" (12 hours, as everywhere)
+static void wx_hours() {
+  int h = 12;
+  if (halo_clock_valid()) {
+    const time_t now = time(nullptr);
+    struct tm t;
+    localtime_r(&now, &t);
+    h = t.tm_hour;
+  }
+  wx_hour_at = h;
+  for (int i = 0; i < WX_HOURS; i++) {
+    const int hh = (h + i) % 24;
+    snprintf(wx_hour[i], sizeof(wx_hour[i]), "%d%s", hh % 12 ? hh % 12 : 12, hh < 12 ? "AM" : "PM");
+  }
+}
+
+// Strings of all pages, and the hours
 static void wx_fill(bool animate = false) {
   for (int p = 0; p < WX_PAGES; p++) {
     const WxDay &d = wx_day(p);
@@ -106,17 +123,7 @@ static void wx_fill(bool animate = false) {
     snprintf(w.lo, sizeof(w.lo), "%d", d.lo);
     halo_roll_set(w.t_now, w.now, animate);
   }
-  int h = 12;
-  if (halo_clock_valid()) {
-    const time_t now = time(nullptr);
-    struct tm t;
-    localtime_r(&now, &t);
-    h = t.tm_hour;
-  }
-  for (int i = 0; i < WX_HOURS; i++) {
-    const int hh = (h + i) % 24;
-    snprintf(wx_hour[i], sizeof(wx_hour[i]), "%d%s", hh % 12 ? hh % 12 : 12, hh < 12 ? "AM" : "PM");
-  }
+  wx_hours();
 }
 
 // Digits of a font, as Halo draws them: from the line top to the first and past the last row with ink (glyph ext rows)
@@ -182,6 +189,8 @@ static void weather_update(float dt) {
   }
   if (!wx_drag) halo_spring_run(wx_pg, K_PAGER, dt);
   for (auto &w : wxp) halo_roll_update(w.t_now, dt);
+  // A new hour (or the clock was set) with the screen open: the hours were made only when it opened and stayed
+  if (clock_h >= 0 && clock_h != wx_hour_at) wx_hours();
 }
 
 static void image_at(HaloItem &it, const HaloImage &im, float x, float y, float s, float a) {

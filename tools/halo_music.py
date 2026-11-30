@@ -68,6 +68,11 @@ def read_conf(path):
     return tracks
 
 
+def cut(text, limit=55):
+    """UTF-8 of at most limit bytes, cut between characters (the board keeps 56 bytes: these and a zero)."""
+    return text.encode("utf-8")[:limit].decode("utf-8", "ignore").encode("utf-8")
+
+
 def encode(src):
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "a.wav")
@@ -106,7 +111,7 @@ def main():
     off = 0x10000
     for i, (f, title, artist) in enumerate(tracks):
         body, samples = encode(os.path.join(sketch, f))
-        t, a = title.encode("utf-8")[:55], artist.encode("utf-8")[:55]
+        t, a = cut(title), cut(artist)
         struct.pack_into("<III56s56s", head, 16 + i * 128, off, len(body), samples, t, a)
         blob += b"\xff" * (off - 0x10000 - len(blob)) + body
         print(f"  {title} — {artist}: {int(samples / RATE) // 60}:{int(samples / RATE) % 60:02d}, {len(body) / 1024:.0f} KB")

@@ -669,19 +669,21 @@ void HALO_HOT halo_mask(const HaloMask &m, float x, float y, uint32_t rgb, float
 }
 
 // ---------- Text ----------
+// The next character. Broken UTF-8 — a string cut in the middle of a character (a title cut at a byte count), a stray
+// continuation byte — gives U+FFFD (no glyph: nothing is drawn) and stops at the byte that does not belong. It used to
+// take the bytes that should have followed without looking: a cut-off last character swallowed the terminating zero,
+// and whoever walked the string (while (*s)) went on into the memory after it
 static uint32_t utf8_next(const char *&s) {
   const uint8_t c = *s++;
   if (c < 0x80) return c;
-  if ((c >> 5) == 6) return ((c & 31) << 6) | (*s++ & 63);
-  if ((c >> 4) == 14) {
-    uint32_t v = (c & 15) << 12;
-    v |= (*s++ & 63) << 6;
-    return v | (*s++ & 63);
+  const int n = (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : 0;  // continuation bytes to come
+  if (!n) return 0xFFFD;
+  uint32_t v = c & (0x3F >> n);
+  for (int i = 0; i < n; i++) {
+    if ((*s & 0xC0) != 0x80) return 0xFFFD;
+    v = v << 6 | (*s++ & 63);
   }
-  uint32_t v = (c & 7) << 18;
-  v |= (*s++ & 63) << 12;
-  v |= (*s++ & 63) << 6;
-  return v | (*s++ & 63);
+  return v;
 }
 
 static const HaloMask *glyph(const HaloFont &f, uint32_t cp) {

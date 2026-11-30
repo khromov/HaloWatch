@@ -603,6 +603,9 @@ static void pl_ring_shape(ShapeK &k, bool ring, float w_pill, float h_pill, floa
 
 static void player_enter() {
   pl_armed = pl_small_armed = pl_vol_armed = -1;
+  // The volume screen does not outlive a visit: its 3 s countdown runs only while the player is up (player_update),
+  // and left open on the way out it was what the player opened onto the next time, however much later
+  halo_spring_set(pl_vol_screen, 0), pl_vol_idle_in = 0;
 }
 
 static void player_layout(const HaloView &v) {
