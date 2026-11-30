@@ -5,9 +5,9 @@
 // display, and the board sleeps right there. Wake-ups: a touch (touch INT, GPIO21, low), BOOT (GPIO0, low), motion
 // (after halo_motion_begin), a timer. The next update sees halo_woke().
 // Motion on the AMOLED-1.8: the sensor's INT1 goes only to the IO expander, whose own INT reaches no GPIO — so it
-// cannot wake the chip. It is polled instead: every 100 ms by the touch task while awake, and in sleep by a timer
-// every motion_poll_ms (250 ms; command motion poll N): a short wake-up — read the expander, sleep on if INT1 has not
-// flipped. The command motion shows how long those wake-ups keep the chip up.
+// cannot wake the chip. The sensor is polled instead: every 100 ms by the touch task while awake, and in sleep by a
+// timer every motion_poll_ms (250 ms; command motion poll N): a short wake-up — read its status, sleep on if it has
+// seen no motion. The command motion shows how long those wake-ups keep the chip up.
 // On USB power, or while someone holds halo_stay_awake (Wi-Fi), the board only pretends: a really sleeping board
 // leaves the USB port silent and cannot be flashed. The same wake-ups are then watched once a frame, the CPU at 80 MHz.
 // Time during sleep is counted by the RTC slow clock. The default one, the slow RC oscillator (~140 kHz), ran 0.54 %
@@ -20,30 +20,30 @@
 #include <esp_sleep.h>
 #include <soc/rtc.h>
 
-// ---------- Motion sensor: wake-on-motion on INT1 (register sequence as SensorLib configWakeOnMotion) ----------
+// ---------- Motion sensor: wake-on-motion (register sequence as SensorLib configWakeOnMotion) ----------
 static HaloI2c imu;
 static volatile bool imu_on;
-static volatile uint32_t imu_edges;
+static volatile uint32_t imu_seen;  // polls that found motion
 // The board wakes on motion only after lying still: pressing BOOT or putting it down in a hand moves it too. A burst
-// starts with an edge after at least SETTLE_US of quiet; motion wakes only if a burst started after the sleep did
+// starts with motion after at least SETTLE_US of quiet; motion wakes only if a burst started after the sleep did
 #define SETTLE_US 1500000
 static volatile uint32_t motion_poll_ms = 250;
 static volatile uint32_t polls, poll_us;  // motion polls in real sleep and the time awake in them (entry + after wake)
 static volatile int64_t imu_last_us = -SETTLE_US, imu_burst_us = -SETTLE_US;
-static int imu_level = -1;  // INT1 as last read from the expander
 static portMUX_TYPE imu_mux = portMUX_INITIALIZER_UNLOCKED;
 
-// The expander's inputs (ht_exio): INT1 flipped since the last look — an edge (the touch task and the sleep both look)
-void hp_motion_poll(int exio) {
-  if (!imu_on || exio < 0) return;
-  const int l = exio >> HALO_EXIO_IMU_INT1 & 1;
+// Has the sensor seen motion since the last look (the touch task and the sleep both look)? Its STATUS1 (0x2F), bit 2
+// — wake-on-motion: set by a sample over the threshold, cleared by reading it (on the board: 0x04, then 0x00; the
+// same bit in SensorLib). It used to be the level of INT1 on the IO expander, which the sensor flips on every such
+// sample: an even number of them between two looks left the level as it was, and that motion was not seen (with the
+// threshold at 1 mg, where noise alone trips every sample: 3 of 10 looks a second)
+void hp_motion_poll() {
+  uint8_t st = 0;
+  if (!imu_on || !halo_i2c_read(imu, 0x2F, &st, 1) || !(st & 0x04)) return;
   const int64_t t = esp_timer_get_time();
   portENTER_CRITICAL(&imu_mux);
-  if (imu_level >= 0 && l != imu_level) {
-    if (t - imu_last_us >= SETTLE_US) imu_burst_us = t;
-    imu_last_us = t, imu_edges++;
-  }
-  imu_level = l;
+  if (t - imu_last_us >= SETTLE_US) imu_burst_us = t;
+  imu_last_us = t, imu_seen++;
   portEXIT_CRITICAL(&imu_mux);
 }
 
@@ -85,21 +85,21 @@ bool halo_motion_begin(int mg) {
   imu_wait(0x2D, 0x80, 0x00);
   halo_i2c_write(imu, 0x08, 0x01);       // CTRL7: accelerometer on
   halo_i2c_write(imu, 0x02, 0x40 | 0x08);  // CTRL1: INT1 output on
-  imu_level = -1, imu_on = true;
-  hp_motion_poll(ht_exio());
+  imu_reg(0x2F);  // a flag from before these settings is not motion
+  imu_on = true;
   halo_command("motion", [](const char *a) {
     if (!strncmp(a, "poll", 4)) motion_poll_ms = constrain(atoi(a + 4), 50, 5000);
-    LOG("motion: %lu edges, INT1 %d, last burst %.1f s ago; in sleep polled every %lu ms: %lu polls, %.0f us awake each\n",
-        (unsigned long)imu_edges, imu_level, (esp_timer_get_time() - imu_burst()) / 1e6f, (unsigned long)motion_poll_ms,
-        (unsigned long)polls, polls ? (float)poll_us / polls : 0.0f);
+    LOG("motion: seen in %lu polls, last burst %.1f s ago; in sleep polled every %lu ms: %lu polls, %.0f us awake "
+        "each\n", (unsigned long)imu_seen, (esp_timer_get_time() - imu_burst()) / 1e6f,
+        (unsigned long)motion_poll_ms, (unsigned long)polls, polls ? (float)poll_us / polls : 0.0f);
   });
-  LOG("motion: wake-on-motion %d mg (QMI8658 INT1 on the IO expander, polled)%s\n", mg,
+  LOG("motion: wake-on-motion %d mg (QMI8658, its status polled over I2C)%s\n", mg,
       done ? "" : ", settings NOT confirmed");
   return done;
 }
 
 uint32_t halo_motion_count() {
-  return imu_edges;
+  return imu_seen;
 }
 
 // ---------- Sleep ----------
@@ -168,8 +168,8 @@ static bool motion_new() {  // the board was lying still, and then it moved — 
   return imu_on && imu_burst() > asleep_at_us;
 }
 
-// One light sleep; motion — whether to look at the motion sensor (a timer every motion_poll_ms: its INT1 cannot wake
-// the chip). 0 — woke only to look, and nothing moved. The log line is the caller's: some wake-ups are internal
+// One light sleep; motion — whether to look at the motion sensor (a timer every motion_poll_ms: it cannot wake the
+// chip itself). 0 — woke only to look, and nothing moved. The log line is the caller's: some wake-ups are internal
 static uint8_t sleep_now(uint32_t ms, bool motion) {
   const int64_t t_in = esp_timer_get_time();
   clock_prepare();
@@ -200,10 +200,10 @@ static uint8_t sleep_now(uint32_t ms, bool motion) {
   ht_bus_unlock();
   uint8_t w = c == ESP_SLEEP_WAKEUP_TIMER ? HALO_WAKE_TIMER : !lb ? HALO_WAKE_BOOT : HALO_WAKE_TOUCH;
   if (w == HALO_WAKE_TIMER && poll) {  // woke to look at the sensor
-    const uint32_t e0 = imu_edges;
-    hp_motion_poll(ht_exio());
+    const uint32_t seen = imu_seen;
+    hp_motion_poll();
     polls++, poll_us += (uint32_t)((t_sleep - t_in) + (esp_timer_get_time() - t_wake));
-    if (imu_edges == e0) return 0;
+    if (imu_seen == seen) return 0;
     w = HALO_WAKE_MOTION;
   }
   if (w != HALO_WAKE_TIMER) ht_kick();  // the report whose pulse woke the board: its interrupt was off

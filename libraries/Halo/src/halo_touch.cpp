@@ -14,8 +14,8 @@
 //
 // On the same bus is the AXP2101 power chip (0x34): it reads the PWR button, not the ESP32. Every 100 ms the same task
 // reads its interrupt flags (register 0x49: bit 3 — short press, after release; bit 2 — long, ~1.5 s, while held) and
-// clears them by writing the same bits back, and the expander's inputs (the motion sensor's INT1 is there:
-// halo_power.cpp). The i2c_master driver has one bus for all the chips and interleaves them itself.
+// clears them by writing the same bits back, and asks the motion sensor whether it has seen motion (halo_power.cpp).
+// The i2c_master driver has one bus for all the chips and interleaves them itself.
 // Every 2 s — the battery: present (0x00, bit 3), USB (0x00 bit 5 and 0x01 bit 3 = 0), charging (0x01, bits 6..5 = 1),
 // percent (0xA4 — the chip's "fuel gauge", enabled by bit 3 in 0x18), voltage (0x34/0x35, mV — the ADC is enabled by
 // bit 0 in 0x30).
@@ -162,16 +162,6 @@ uint8_t halo_pwr_event() {
   return __atomic_exchange_n(&pwr_ev, 0, __ATOMIC_RELAXED);
 }
 
-// Expander: inputs (register 0)
-int ht_exio() {
-  if (!exio) return -1;
-  uint8_t r = 0, v = 0;
-  ht_bus_lock();
-  const bool ok = i2c_master_transmit_receive(exio, &r, 1, &v, 1, 20) == ESP_OK;
-  ht_bus_unlock();
-  return ok ? v : -1;
-}
-
 uint8_t ht_rev() {
   return rev;
 }
@@ -211,14 +201,14 @@ static void touch_wake_reset() {
 }
 
 static void touch_task(void *) {
-  static uint32_t exio_at;
+  static uint32_t motion_at;
   for (;;) {
     if (tp_reset) tp_reset = false, touch_wake_reset();
     ht_bus_lock();
     pmu_poll();
     battery_poll();
     ht_bus_unlock();
-    if (millis() - exio_at >= 100) exio_at = millis(), hp_motion_poll(ht_exio());
+    if (millis() - motion_at >= 100) motion_at = millis(), hp_motion_poll();
     if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60))) {  // 60 ms without reports — the finger is gone
       if (hist_n) release("timeout");
       continue;

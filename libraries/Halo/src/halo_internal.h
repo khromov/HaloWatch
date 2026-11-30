@@ -38,7 +38,6 @@
 enum : uint8_t { HALO_REV_UNKNOWN, HALO_REV_V1, HALO_REV_V2 };
 bool ht_bus_begin();  // bus, expander: panel power, panel and touch resets; the revision — from the touch
 uint8_t ht_rev();
-int ht_exio();        // the expander's inputs (a byte), −1 — did not answer
 void ht_touch_setup(bool low_power);  // touch chip settings (after its reset): reports, its own low-power scan
 // The chip's low-power scan: on while the board sleeps, off when it wakes (reset — by its reset pin: no touch woke it)
 void ht_touch_low_power(bool on, bool reset = false);
@@ -84,7 +83,7 @@ void ht_kick();  // read a touch report now (its interrupt may have been off —
 // ---------- Sleep (halo_power.cpp) ----------
 void hf_cpu(bool fast);  // CPU clock (halo_frame.cpp): 240 MHz (as at start) / 80 MHz — unless pinned
 void hp_frame_end();  // the engine, once the frame is on screen: sleep if asked; when "pretending" — wait for a wake-up
-void hp_motion_poll(int exio);  // the touch task, every 100 ms: the expander's inputs — has the motion INT1 flipped?
+void hp_motion_poll();  // the touch task, every 100 ms (and the sleep): has the motion sensor seen motion?
 void hu_swallow_touch();  // the touch that woke the board: not a press until the finger is lifted (halo_ui.cpp)
 void hf_swallow_boot();   // the BOOT press that woke the board: not a press (halo_frame.cpp)
 void hp_nap(uint32_t ms);  // power lab: a real light sleep of ms (also on USB), a touch or BOOT ends it earlier

@@ -131,14 +131,14 @@ bool halo_asleep();                // "pretending" to sleep (on USB): update run
 void halo_sleep_on_usb(bool on);   // really sleep on USB too (for tests; off by default)
 void halo_wake();                  // "pretending" (on USB): wake now, as from a touch (a serial command)
 void halo_stay_awake(bool hold);   // don't really sleep while held (Wi-Fi, sound): a counter, true/false in pairs
-// The QMI8658 motion sensor (I2C 0x6B): "wake on motion" — it watches the accelerometer by itself and toggles INT1 on
-// every sample above the threshold (128 times a second). A board lying still stays quiet at 150 mg, picking it up
-// triggers it. INT1 on this board goes only to the IO expander: it is polled (awake — every 100 ms, in sleep — by a
-// timer every 250 ms).
+// The QMI8658 motion sensor (I2C 0x6B): "wake on motion" — it watches the accelerometer by itself (128 samples a
+// second) and sets a flag in its status register on a sample above the threshold. A board lying still stays quiet at
+// 150 mg, picking it up triggers it. Its interrupt pin on this board goes only to the IO expander and cannot wake the
+// chip: the flag is polled over I2C (awake — every 100 ms, in sleep — by a timer every 250 ms).
 // It wakes only if the board lay still for 1.5 s before: put to sleep in the hand (BOOT) — it won't wake until it is
 // put down and picked up again.
 // Call in setup (waits for the sensor for up to 0.5 s); the sensor gives no other data in this mode. The motion
-// command — the count and INT1
+// command — the count, the last burst and the polls in sleep
 bool halo_motion_begin(int mg = 150);
 uint32_t halo_motion_count();      // how many times it fired since start (grows while the board is being moved)
 
