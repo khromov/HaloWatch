@@ -312,6 +312,7 @@ void hp_frame_end() {
     // Really asleep: nobody holds the board up, it is not on USB (or allowed), BOOT and the finger are up
     if (!holds && (!usb || on_usb_ok) && boot_up && !finger) {
       hf_cpu(false);
+      ha_sleep();  // the sound's own switch-off, 3 s after it goes quiet, does not run in sleep
       w = sleep_real();
       if (w == WAKE_USB) {
         w = 0;

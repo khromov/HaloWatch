@@ -105,6 +105,7 @@ bool ht_begin();
 // ---------- Sound (halo_audio.cpp) ----------
 int ha_lab_audio(int on);  // power lab: 0 — stop (I2S off, codec standby), 1 — run, −1 — ask; −1 back — never started
 uint32_t ha_suspends();   // how many times the sound was switched off after silence
+void ha_sleep();          // before a real sleep: the sound off now, if it is still on
 
 // ---------- Power lab (halo_powerlab.cpp): command power — what the hardware measures, switchable test states ----------
 void hl_begin();

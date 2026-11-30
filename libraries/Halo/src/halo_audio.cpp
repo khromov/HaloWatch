@@ -14,7 +14,9 @@
 // DMA) stopped, and the codec's analog supply (AXP2101 ALDO1 → A3V3: codec AVDD and the mic; its digital side is on
 // VCC3V3, so it stays on the I2C bus). The task then looks for sound 10 times a second, or at once on halo_audio_kick.
 // Sound again: ALDO1 on, I2S on, the codec set up from reset, ~60 ms of zeros, and only then the amplifier — the DAC
-// powering up is not heard as a pop. ALDO1 is off from the start until the first sound (halo_touch.cpp).
+// powering up is not heard as a pop. ALDO1 is off from the start until the first sound (halo_touch.cpp), and the first
+// sound comes up the same way: halo_audio_begin only prepares the I2S channel. Before a real sleep everything is
+// switched off at once (ha_sleep): the countdown does not run while the board sleeps.
 #include "halo_internal.h"
 
 #include <driver/gpio.h>
@@ -73,7 +75,8 @@ static void es_suspend() {
 
 static TaskHandle_t task;
 static volatile bool lab_off;   // power lab: held off (power audio off)
-static volatile bool running;   // I2S and the codec on (false — suspended)
+static volatile bool running;   // I2S and the codec on (false — suspended, or not started yet)
+static volatile bool sleep_req; // the board is about to sleep for real: off now (ha_sleep)
 static volatile uint32_t suspends;
 
 static void suspend() {  // the amplifier is already off
@@ -126,6 +129,11 @@ static void audio_task(void *) {
       i2s_channel_write(tx, st, sizeof(st), &w, pdMS_TO_TICKS(200));
       continue;
     }
+    if (sleep_req) {  // a real sleep is coming: the amplifier, a moment for it to go quiet, then everything
+      if (pa) gpio_set_level((gpio_num_t)HALO_PIN_PA, 0), pa = false, vTaskDelay(pdMS_TO_TICKS(20));
+      suspend();
+      continue;
+    }
     if (vol_dirty) {
       vol_dirty = false;
       ht_bus_lock();
@@ -159,11 +167,12 @@ bool halo_audio_begin(HaloAudioFill fill, int sample_rate) {
     return false;
   }
   rate = sample_rate, fill_cb = fill;
-  ht_pmu_aldo1(true);  // the codec's analog supply (off until the first sound)
-  delay(5);
   gpio_set_direction((gpio_num_t)HALO_PIN_PA, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t)HALO_PIN_PA, 0);
-  // I2S: the clocks first (the codec needs MCLK to accept its settings)
+  // Only the I2S channel is prepared here, stopped. The codec's supply, the clocks and the codec come on in the task
+  // with the first sound, the way they do after a pause (resume: zeros first, then the amplifier). They used to be
+  // powered here, and the task then switched the amplifier on with the very first samples — the one start without
+  // the 60 ms that keep the DAC's power-up from being heard
   i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   cc.dma_desc_num = 6, cc.dma_frame_num = FRAMES, cc.auto_clear = true;
   if (i2s_new_channel(&cc, &tx, nullptr) != ESP_OK) return LOG("audio: I2S FAILED\n"), tx = nullptr, false;
@@ -174,10 +183,10 @@ bool halo_audio_begin(HaloAudioFill fill, int sample_rate) {
   sc.gpio_cfg.mclk = (gpio_num_t)HALO_PIN_MCLK, sc.gpio_cfg.bclk = (gpio_num_t)HALO_PIN_BCLK;
   sc.gpio_cfg.ws = (gpio_num_t)HALO_PIN_LRCK, sc.gpio_cfg.dout = (gpio_num_t)HALO_PIN_DOUT;
   sc.gpio_cfg.din = I2S_GPIO_UNUSED;
-  i2s_channel_init_std_mode(tx, &sc);
-  i2s_channel_enable(tx);
-  es_setup();
-  running = true;
+  if (i2s_channel_init_std_mode(tx, &sc) != ESP_OK) {
+    i2s_del_channel(tx), tx = nullptr;
+    return LOG("audio: I2S FAILED\n"), false;
+  }
   xTaskCreatePinnedToCore(audio_task, "halo_audio", 3072, nullptr, 5, &task, 0);
   LOG("audio: ES8311 ok, %d Hz\n", rate);
   return true;
@@ -202,4 +211,15 @@ int ha_lab_audio(int on) {
 
 uint32_t ha_suspends() {
   return suspends;
+}
+
+// halo_power.cpp, before a real sleep: everything off now. The SUSPEND_MS countdown runs only while the board is awake:
+// paused and put to sleep (BOOT) within those 3 s, the codec, I2S and ALDO1 stayed on through the whole sleep. (While
+// sound plays this is not reached: the sketch holds the board awake.) Waits for the task to do it, 100 ms at most
+void ha_sleep() {
+  if (!task || !running) return;
+  sleep_req = true;
+  halo_audio_kick();
+  for (int i = 0; i < 50 && running; i++) delay(2);
+  sleep_req = false;
 }
