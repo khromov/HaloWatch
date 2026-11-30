@@ -116,6 +116,7 @@ void halo_sleep(uint32_t ms = 0);  // from update; already asleep ("pretending")
 uint8_t halo_woke();               // in update: the first frame after sleep — what woke it (HALO_WAKE_*), otherwise 0
 bool halo_asleep();                // "pretending" to sleep (on USB): update runs, but the sketch should change nothing
 void halo_sleep_on_usb(bool on);   // really sleep on USB too (for tests; off by default)
+void halo_wake();                  // "pretending" (on USB): wake now, as from a touch (a serial command)
 void halo_stay_awake(bool hold);   // don't really sleep while held (Wi-Fi, sound): a counter, true/false in pairs
 // The QMI8658 motion sensor (I2C 0x6B): "wake on motion" — it watches the accelerometer by itself and toggles INT1 on
 // every sample above the threshold (128 times a second). A board lying still stays quiet at 150 mg, picking it up

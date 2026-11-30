@@ -121,6 +121,7 @@ static void power_build() {  // after halo_begin: the motion sensor is on its I2
   halo_command("aod", [](const char *a) { pw_aod_on = strcmp(a, "off") != 0, LOG("aod: %s\n", pw_aod_on ? "on" : "off"); });
   halo_command("idle", [](const char *a) { pw_idle_s = max(0, atoi(a)), LOG("idle: %d s\n", pw_idle_s); });
   halo_command("sleep", [](const char *) { pw_cmd_sleep = true; });
-  halo_command("wake", [](const char *) { pw_cmd_wake = true; });
+  // The library's sleep ends too (as a touch): otherwise it went on "pretending", the CPU at 80 MHz, until a real wake-up
+  halo_command("wake", [](const char *) { halo_wake(), pw_cmd_wake = true; });
   halo_command("usb", [](const char *a) { halo_sleep_on_usb(strcmp(a, "off") != 0); });
 }

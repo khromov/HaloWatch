@@ -8,7 +8,7 @@
 // cannot wake the chip. It is polled instead: every 100 ms by the touch task while awake, and in sleep by a timer
 // every MOTION_POLL_MS (a wake-up of ~1 ms: read the expander, sleep on if INT1 has not flipped).
 // On USB power, or while someone holds halo_stay_awake (Wi-Fi), the board only pretends: a really sleeping board
-// leaves the USB port silent and cannot be flashed. The same wake-ups are then watched once a frame.
+// leaves the USB port silent and cannot be flashed. The same wake-ups are then watched once a frame, the CPU at 80 MHz.
 // Time during sleep is counted by the RTC slow clock. The default one, the slow RC oscillator (~140 kHz), ran 0.54 %
 // fast in light sleep (half a minute per hour asleep); the fast RC oscillator / 256 (~70 kHz) — 0.03 %. It is
 // switched over before the first sleep, kept running during sleep and measured against the crystal every 5 minutes.
@@ -112,6 +112,12 @@ static uint32_t cal_at_ms;
 
 void halo_sleep(uint32_t ms) {
   req_ms = ms, req = true;
+}
+
+static volatile bool wake_req;
+
+void halo_wake() {
+  wake_req = true;
 }
 
 uint8_t halo_woke() {
@@ -257,13 +263,25 @@ void hp_nap_poll() {
                                                                          : "timer");
 }
 
+// Staying up while "asleep" (USB power, held awake, BOOT or a finger still down): the CPU at 80 MHz — those frames
+// only look for a wake-up — and the clock it had back with the wake-up. Idle at 240 MHz the ESP32-S3 draws ~11 mA
+// more than at 80 (datasheet, Modem-sleep table, WAITI). APB stays at 80 MHz: SPI, I2C, I2S and USB are not affected
+static uint32_t slow_from;  // MHz before (0 — not slowed)
+
+static void cpu_slow(bool on) {
+  if (on && !slow_from && getCpuFrequencyMhz() > 80) slow_from = getCpuFrequencyMhz(), setCpuFrequencyMhz(80);
+  else if (!on && slow_from) setCpuFrequencyMhz(slow_from), slow_from = 0;
+}
+
 void hp_frame_end() {
   woke = 0;
   if (req) {
-    req = false;
+    req = false, wake_req = false;
     if (!asleep) asleep_at_us = esp_timer_get_time(), boot_armed = touch_armed = false;
     sleep_ms = req_ms, asleep = true;
   }
+  const bool wake_now = wake_req;
+  wake_req = false;
   if (!asleep) return;
   const int64_t gone_ms = (esp_timer_get_time() - asleep_at_us) / 1000;
   // BOOT and a touch count once released: the press or tap that put the board to sleep is not a wake-up
@@ -273,7 +291,7 @@ void hp_frame_end() {
   uint8_t w = 0;
   if (sleep_ms && gone_ms >= sleep_ms) w = HALO_WAKE_TIMER;
   else if (boot_armed && !boot_up) w = HALO_WAKE_BOOT;
-  else if (touch_armed && finger) w = HALO_WAKE_TOUCH;
+  else if ((touch_armed && finger) || wake_now) w = HALO_WAKE_TOUCH;
   else if (motion_new()) w = HALO_WAKE_MOTION;
   if (w) {
     LOG("sleep: %.1f s up (USB or held), woke by %s\n", gone_ms / 1000.0f, wake_name(w));
@@ -284,12 +302,16 @@ void hp_frame_end() {
     if (!holds && (!usb || on_usb_ok) && boot_up && !finger) {
       w = sleep_real();
       LOG("sleep: %.1f s, woke by %s\n", (esp_timer_get_time() - asleep_at_us) / 1e6f, wake_name(w));
-    } else if (usb && !on_usb_ok && !told_usb) {
-      told_usb = true;
-      LOG("sleep: on USB power — staying up, waking the same way (halo_sleep_on_usb to really sleep)\n");
+    } else {
+      cpu_slow(true);
+      if (usb && !on_usb_ok && !told_usb) {
+        told_usb = true;
+        LOG("sleep: on USB power — staying up at 80 MHz, waking the same way (halo_sleep_on_usb to really sleep)\n");
+      }
     }
   }
   if (!w) return;
+  cpu_slow(false);
   asleep = false, woke = w;
   if (w == HALO_WAKE_TOUCH) hu_swallow_touch();
   if (w == HALO_WAKE_BOOT) hf_swallow_boot();
