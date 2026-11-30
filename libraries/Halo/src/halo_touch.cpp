@@ -42,25 +42,36 @@ static uint32_t pmu_at, batt_at;
 static HaloBattery batt;
 static portMUX_TYPE batt_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static uint8_t pmu_reg(uint8_t r) {
-  uint8_t v = 0;
-  i2c_master_transmit_receive(pmu, &r, 1, &v, 1, 20);
-  return v;
+static bool reg_write(i2c_master_dev_handle_t d, uint8_t r, uint8_t v);
+
+// The power chip's registers. A read can fail (a glitch on the bus), and its value must not then be taken as 0: 0 put
+// back into the rail register (0x80) would switch DCDC1 — the whole board's 3.3 V — off, and a status of 0 reads as
+// "no battery, no USB". So a read is tried twice, and whoever asked skips its write, or keeps what it knew
+static bool pmu_read(uint8_t r, uint8_t *v) {
+  for (int i = 0; i < 2; i++)
+    if (i2c_master_transmit_receive(pmu, &r, 1, v, 1, 20) == ESP_OK) return true;
+  return false;
 }
 
-static void pmu_set_bits(uint8_t r, uint8_t bits) {
-  const uint8_t w[2] = {r, (uint8_t)(pmu_reg(r) | bits)};
-  i2c_master_transmit(pmu, w, 2, 20);
+static bool pmu_update(uint8_t r, uint8_t clear, uint8_t set) {  // these bits off and on, the rest as read
+  uint8_t v;
+  if (!pmu_read(r, &v)) return LOG("pmu: register 0x%02x did not read — left as it is\n", r), false;
+  v = (v & ~clear) | set;
+  return reg_write(pmu, r, v) || reg_write(pmu, r, v);
 }
 
 static void battery_poll() {
   if (!pmu || (batt.ok && millis() - batt_at < 2000)) return;
   batt_at = millis();
-  const uint8_t s1 = pmu_reg(0x00), s2 = pmu_reg(0x01);
+  // A read failed — the state stays as it was until the next poll: 2 s of "no battery, no USB" could put a watch on
+  // USB into a real sleep (halo_power.cpp), and its port would be gone
+  uint8_t s1, s2, pct = 0, hi = 0, lo = 0;
+  if (!pmu_read(0x00, &s1) || !pmu_read(0x01, &s2)) return;
   HaloBattery b;
   b.ok = true, b.present = s1 & 0x08, b.usb = (s1 & 0x20) && !(s2 & 0x08), b.charging = (s2 >> 5) == 1;
-  b.percent = b.present ? (int8_t)min(100, (int)pmu_reg(0xA4)) : -1;
-  b.mv = b.present ? (uint16_t)((pmu_reg(0x34) & 0x1F) << 8 | pmu_reg(0x35)) : 0;
+  if (b.present && !(pmu_read(0xA4, &pct) && pmu_read(0x34, &hi) && pmu_read(0x35, &lo))) return;
+  b.percent = b.present ? (int8_t)min(100, (int)pct) : -1;
+  b.mv = b.present ? (uint16_t)((hi & 0x1F) << 8 | lo) : 0;
   portENTER_CRITICAL(&batt_mux);
   batt = b;
   portEXIT_CRITICAL(&batt_mux);
@@ -145,7 +156,6 @@ i2c_master_dev_t *ht_dev(int which) {  // power lab: 0 — touch, 1 — AXP2101,
 }
 
 static volatile int8_t lp_want = -1;  // touch chip 0xFE to write after the next report (−1 — nothing pending)
-static bool reg_write(i2c_master_dev_handle_t d, uint8_t r, uint8_t v);
 
 static void touch_task(void *) {
   static uint32_t exio_at;
@@ -194,12 +204,35 @@ void ht_kick() {  // read a report now (its interrupt may have been missed: halo
   if (task) xTaskNotifyGive(task);
 }
 
+// A device on the bus: probed and added once, the same handle from then on (it used to add a bus device on every
+// call, and the driver keeps them all: power reg from a script ate the heap — 3 KB per 40 calls). The probe gets three
+// tries: one missed answer at start must not cost the chip — the expander, the power chip — for the whole run
+#define KNOWN_MAX 12
+static struct {
+  uint8_t addr;
+  i2c_master_dev_handle_t h;
+} known[KNOWN_MAX];
+static int known_n;
+
 i2c_master_dev_t *ht_i2c_device(uint8_t addr) {
-  if (!bus || i2c_master_probe(bus, addr, 50) != ESP_OK) return nullptr;
-  i2c_device_config_t dc = {};
-  dc.dev_addr_length = I2C_ADDR_BIT_LEN_7, dc.device_address = addr, dc.scl_speed_hz = 400000;
+  if (!bus) return nullptr;
   i2c_master_dev_handle_t h = nullptr;
-  return i2c_master_bus_add_device(bus, &dc, &h) == ESP_OK ? h : nullptr;
+  ht_bus_lock();
+  for (int i = 0; i < known_n && !h; i++)
+    if (known[i].addr == addr) h = known[i].h;
+  if (!h && known_n < KNOWN_MAX) {
+    bool there = false;
+    for (int i = 0; i < 3 && !there; i++) {
+      if (i) delay(10);
+      there = i2c_master_probe(bus, addr, 50) == ESP_OK;
+    }
+    i2c_device_config_t dc = {};
+    dc.dev_addr_length = I2C_ADDR_BIT_LEN_7, dc.device_address = addr, dc.scl_speed_hz = 400000;
+    if (there && i2c_master_bus_add_device(bus, &dc, &h) == ESP_OK) known[known_n++] = {addr, h};
+    else h = nullptr;
+  }
+  ht_bus_unlock();
+  return h;
 }
 
 HaloI2c halo_i2c(uint8_t addr) {
@@ -247,12 +280,16 @@ bool ht_bus_begin() {
   delay(20);
   reg_write(exio, 0x01, 0x87);  // everything high: the panel is powered, the resets released
   delay(150);
-  // Revision — by the touch chip
-  for (uint8_t a : {(uint8_t)0x15, (uint8_t)0x38})
-    if (i2c_master_probe(bus, a, 50) == ESP_OK) {
-      tp_addr = a, rev = a == 0x15 ? HALO_REV_V2 : HALO_REV_V1;
-      break;
-    }
+  // Revision — by the touch chip. A few tries: with one missed answer the board would run as "V2, no touch" until a
+  // restart
+  for (int i = 0; i < 5 && !tp_addr; i++) {
+    if (i) delay(20);
+    for (uint8_t a : {(uint8_t)0x15, (uint8_t)0x38})
+      if (i2c_master_probe(bus, a, 50) == ESP_OK) {
+        tp_addr = a, rev = a == 0x15 ? HALO_REV_V2 : HALO_REV_V1;
+        break;
+      }
+  }
   LOG("board: AMOLED-1.8 %s\n", rev == HALO_REV_V2 ? "V2 (CO5300, CST820)" : rev == HALO_REV_V1 ? "V1 (SH8601, FT3168)"
                                                                                                  : "— touch NOT FOUND (taken as V2)");
   if (!rev) rev = HALO_REV_V2;
@@ -290,44 +327,34 @@ void ht_touch_low_power(bool on) {
 void ht_pmu_aldo1(bool on) {
   if (!pmu) return;
   ht_bus_lock();
-  const uint8_t v = pmu_reg(0x90);
-  reg_write(pmu, 0x90, on ? v | 0x01 : v & ~0x01);
+  pmu_update(0x90, on ? 0x00 : 0x01, on ? 0x01 : 0x00);
   ht_bus_unlock();
 }
 
 bool ht_begin() {
   if (!bus) return false;
-  i2c_device_config_t dc = {};
-  dc.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-  dc.scl_speed_hz = 400000;
   bool found = false;
   if (tp_addr) {
-    dc.device_address = tp_addr;
-    found = i2c_master_bus_add_device(bus, &dc, &dev) == ESP_OK;
-    if (!found) dev = nullptr;
+    dev = ht_i2c_device(tp_addr);
+    found = dev != nullptr;
     ht_touch_setup(false);  // full scan; the low-power one only in sleep
   }
   // Power chip: interrupts for a short and a long PWR press (register 0x41, bits 3 and 2); clear the old flags
-  dc.device_address = 0x34;
-  if (i2c_master_probe(bus, 0x34, 50) == ESP_OK && i2c_master_bus_add_device(bus, &dc, &pmu) == ESP_OK) {
-    uint8_t reg = 0x41, en = 0;
-    i2c_master_transmit_receive(pmu, &reg, 1, &en, 1, 20);
-    const uint8_t w[2] = {0x41, (uint8_t)(en | 0x0C)}, c[2] = {0x49, 0x0F};
-    i2c_master_transmit(pmu, w, 2, 20);
-    i2c_master_transmit(pmu, c, 2, 20);
-    pmu_set_bits(0x30, 0x01), pmu_set_bits(0x68, 0x01), pmu_set_bits(0x18, 0x08);  // battery ADC, detection, fuel gauge
+  pmu = ht_i2c_device(0x34);
+  if (pmu) {
+    pmu_update(0x41, 0x00, 0x0C);
+    reg_write(pmu, 0x49, 0x0F);
+    // Battery ADC, battery detection, fuel gauge
+    pmu_update(0x30, 0x00, 0x01), pmu_update(0x68, 0x00, 0x01), pmu_update(0x18, 0x00, 0x08);
     // The TS pin is not a temperature sensor (XPowersLib disableTSPinMeasure): function "external input", its ADC off
-    const uint8_t ts = pmu_reg(0x50);
-    reg_write(pmu, 0x50, (ts & 0xF0) | 0x10);
-    reg_write(pmu, 0x30, pmu_reg(0x30) & ~0x02);
+    pmu_update(0x50, 0x0F, 0x10);
+    pmu_update(0x30, 0x02, 0x00);
     // Rails with nothing on them (schematic: only DCDC1 → VCC3V3 and ALDO1 → A3V3 are wired; DCDC2–4 have no
     // inductor, ALDO2–4 go to test pads, BLDO1–2, CPUSLDO and DLDO1–2 to nothing) — off. The chip comes up with them
     // all on (0x80 = 0x0F, 0x90 = 0xFF, 0x91 = 0x01). ALDO1 too, until the first sound (halo_audio.cpp)
-    reg_write(pmu, 0x80, pmu_reg(0x80) & ~0x0E);  // DCDC2, DCDC3, DCDC4 (bit 0 — DCDC1 — stays)
-    reg_write(pmu, 0x90, 0x00);                   // ALDO1–4, BLDO1–2, CPUSLDO, DLDO1
-    reg_write(pmu, 0x91, pmu_reg(0x91) & ~0x01);  // DLDO2
-  } else {
-    pmu = nullptr;
+    pmu_update(0x80, 0x0E, 0x00);  // DCDC2, DCDC3, DCDC4 (bit 0 — DCDC1, the board's own 3.3 V — as read)
+    reg_write(pmu, 0x90, 0x00);    // ALDO1–4, BLDO1–2, CPUSLDO, DLDO1
+    pmu_update(0x91, 0x01, 0x00);  // DLDO2
   }
   halo_command("battery", [](const char *) {
     const HaloBattery b = halo_battery();
