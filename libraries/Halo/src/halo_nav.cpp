@@ -336,7 +336,9 @@ static bool sheet_update(float dt) {
       // The direction is decided only at rest: caught mid-way, the scale of whoever is visible now doesn't jump
       if (sheet.x == sheet.target) sheet_in = sheet.x < 0.5f, sheet_dir = dir;
       sheet_drag = true, sheet_g0 = sheet.x;
-      // The screen over the face was still closing — close it at once: the new gesture is about something else
+      // The screen over the face was still closing — close it at once: the new gesture is about something else.
+      // (Known: it is forgotten only by the next frame's over_update, so in this frame's layout the face is still
+      // placed by the closed screen's transition — at rest — and not by this gesture: one frame, a few pixels)
       if (over_on) halo_spring_set(over_q, 0), halo_spring_set(over_pull, 0);
     }
   }

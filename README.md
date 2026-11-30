@@ -44,10 +44,12 @@ in its 8-colour idle mode, dimmed.
   nothing.
 - **Buttons**: BOOT turns the screen fully off (the panel sleeps) and puts the board to sleep (a touch, BOOT or picking
   it up wakes it — picking up only after it has lain still, so turning it off in your hand does not wake it again);
-  PWR locks the touch screen (a lock icon appears at the top), a long press unlocks.
+  PWR locks the touch screen (a lock icon appears at the top), a long press unlocks. PWR works with the screen on:
+  in Always On and with the screen off it does nothing (it does not wake the watch either).
 - **Time**: kept by the board's real-time clock (PCF85063), which keeps going while the board is off as long as a
   battery or USB is connected. Set it from your computer with `python3 tools/halo_time.py`. Until it is set (or after
-  it lost power), the watch starts at a random date and time.
+  it lost power), the watch starts at a random date and time. After every sleep the watch checks its own clock
+  against it.
 
 There is no Wi-Fi in this version. The weather and health numbers are demo data.
 
@@ -99,7 +101,8 @@ An I2C scan of a V2 board finds `0x15` CST820, `0x18` ES8311, `0x20` TCA9554, `0
 - **Only what changed is drawn.** Every element knows where it was and where it is now; only those parts of the
   screen are redrawn and sent. A new minute on the face is ~5 % of the screen, ~1 ms.
 - **Own display driver.** The screen is drawn in bands of 16 rows. While one band goes out over QSPI by DMA, the next
-  one is already being drawn. The whole screen is ~8 ms of bus time at 80 MHz.
+  one is already being drawn. The whole screen is ~8 ms of bus time at 80 MHz (faster than the panel's datasheet
+  allows: see [Known limitations](#known-limitations)).
 - **Both cores draw each band**, left and right halves, with a moving border so they finish together.
 - **No tearing.** The display reports each refresh with its TE signal; a light frame is sent ahead of the refresh,
   a heavy one right behind it.
@@ -113,7 +116,9 @@ An I2C scan of a V2 board finds `0x15` CST820, `0x18` ES8311, `0x20` TCA9554, `0
   the finger moves by even steps.
 - **Light sleep.** Memory and program stay, so waking takes ~20–35 ms to a picture — no boot. The AMOLED keeps the
   Always On picture by itself while the processor sleeps. Time in sleep is counted by the fast RC oscillator / 256:
-  the default slow one ran 0.5 % fast (half a minute per hour asleep), this one 0.03–0.06 %.
+  the default slow one ran 0.5 % fast (half a minute per hour asleep), this one 0.03–0.06 % — up to a minute a day,
+  so after every sleep the clock is compared with the real-time clock and set from it when they are 2 s or more
+  apart.
 - **Springs, as in Wear OS.** Stiffness, damping, durations and how cards shrink at the edge come from the open
   source code of Compose for Wear OS. A spring is solved exactly, so a bounce looks the same at any frame rate.
 
@@ -149,21 +154,47 @@ What the firmware does for that:
 - **The CPU drops to 80 MHz** after half a second with nothing to draw and goes back to 240 MHz before the next frame
   with something to draw. The prebuilt Arduino core has ESP-IDF's power management compiled out, so the frame engine
   does it itself.
-- **Screen off puts the panel to sleep** (Sleep In), not only blank: a blank panel kept scanning at 60 Hz.
+- **Screen off puts the panel to sleep** (Sleep In), not only blank: a blank panel kept scanning at 60 Hz. Nothing
+  is drawn while it is off — with music playing too, the CPU stays at 80 MHz — and switching it on redraws the
+  screen.
 - **Always On uses the panel's idle mode**: 15 Hz and 8 colours (`aod idle off` brings back the grey anti-aliased
-  version).
+  version). The frame engine follows the panel's 15 Hz there.
 - **The touch chip's own low-power scan** runs while the board sleeps; awake, it scans at full rate (in low-power
   scan a light, quick swipe was sometimes missed).
 - **Sound switches itself off** 3 s after it goes quiet: the codec to standby, I2S stopped and the codec's analog
-  supply (ALDO1) off. The next sound brings it back in ~60 ms, without a pop.
+  supply (ALDO1) off. The next sound — the first one after start as well — brings it back in ~60 ms, without a pop.
+  Before a real sleep it is switched off at once.
 - **Unused power rails off**: the AXP2101 comes up with all its converters and regulators on; only DCDC1 and ALDO1
   are wired on this board.
 - **Motion polling**: the motion sensor's interrupt reaches only the IO expander, whose own interrupt goes nowhere, so
-  in sleep the board wakes for a moment 4 times a second to look at it (`motion poll N` changes the interval).
+  in sleep the board wakes for a moment (~0.75 ms) 4 times a second to ask the sensor whether it has seen motion — its
+  wake-on-motion flag, which it keeps until it is read (`motion poll N` changes the interval). Once a second the same
+  wake-up asks the power chip whether USB has been plugged in.
 
 The `power` command shows what the board can measure (voltages, rails, CPU clock and load, frame and refresh rate)
 and switches test states for a meter: `power cpu 80|240|auto`, `power panel sleep|on`, `power white 255`,
 `power touch sleep|on`, `power nap 30`, `power reset` and more (`power help`).
+
+### Known limitations
+
+- **The display bus runs at 80 MHz, above the CO5300's datasheet.** For pixels over 4-wire QSPI the datasheet allows
+  50 MHz. 80 MHz works on the V2 board this was developed and measured on (as it did on the round 1.75C), but it is
+  outside the specification. The ESP32-S3 makes 80 MHz / n, so the next step down is 40 MHz: add
+  `cfg.bus_hz = 40000000;` before `halo_begin` in `setup()` (`HaloWatch.ino`; the field is `HaloConfig.bus_hz`) — the
+  whole screen then takes ~16 ms of bus time instead of ~8, and heavy frames (the card list) are sent behind the
+  refresh more often. V1 (SH8601) already runs at 40 MHz.
+- **No low-battery switch-off.** The firmware shows the battery level but does nothing about an empty one; only the
+  AXP2101's own power-off threshold protects the cell, at its default of 2.6 V.
+- **The real-time clock's crystal load is not tuned.** The PCF85063's CAP_SEL bit is left as found (7 pF; the board
+  adds 22 pF capacitors of its own): which setting keeps better time has not been measured.
+- **Images and masks are at most 256 px wide** (a byte per column number in the assets' row tables); nothing checks
+  it. The widest one here is 87 px.
+- A `prof` line in the log loses its end when a part takes 10 ms or more (log lines are cut at 192 bytes).
+- Swiping up to the gallery in the split second while the Weather screen (opened from the face) is still closing
+  places the face for one frame as that closing transition left it.
+- Comments in the code mention `docs/…`, `lib/…`, `projects/…`, `experiments/…`, `design/…` and `tools/trace.py`,
+  `record.py`, `screenshot.py`: they belong to the larger project this firmware was developed in and are not part of
+  this repository.
 
 ## Install
 
@@ -224,12 +255,17 @@ The firmware listens on the USB serial port (115200). A few commands: `face`, `f
 `shot`, `log`, `sys`, `power`, `motion`; Always On: `sleep`, `wake`, `aod on|off`, `aod idle on|off`, `idle N`
 (seconds, 0 — never).
 
+`boot`, `tap`, `swipe` and the other synthetic input are for a watch that is awake: unlike the real BOOT button or a
+real touch they do not wake it from Always On or from the dark — send `wake` first. `pwr` there does nothing, as the
+button. `aod on|off` is used the next time the watch goes idle; `aod idle on|off` applies at once.
+
 When you open the port yourself: the ESP32-S3's USB serial resets the chip if RTS is high while DTR is low. Open it
 with both high, then drop RTS first and DTR second (`tools/halo_time.py` does this); many terminal programs drop DTR
 first and reset the board on every connect.
 
 On USB power the watch does not really sleep (the USB port would go quiet and the board could not be flashed): it
-dims and wakes the same way, the processor just slows down. On battery it really sleeps. `usb on` makes it sleep on
+dims and wakes the same way, the processor just slows down. On battery it really sleeps; plugged into USB while
+asleep, it notices within about a second and stays up from then on, so the port comes up. `usb on` makes it sleep on
 USB too — for measurements only: after a long real sleep our Mac dropped the board until it was replugged.
 
 ## Project layout
@@ -244,7 +280,7 @@ USB too — for measurements only: after a long real sleep our Mac dropped the b
 
 | Version | What's new |
 | --- | --- |
-| this branch (unreleased) | Port to the ESP32-S3-Touch-AMOLED-1.8 (V1 and V2): rectangular layout, the real-time clock, power work (CPU scaling, panel sleep, audio and touch power-down) |
+| this branch (unreleased) | Port to the ESP32-S3-Touch-AMOLED-1.8 (V1 and V2): rectangular layout, the real-time clock, power work (CPU scaling, panel sleep, audio and touch power-down); fixes from a code review (frame engine, sleep and wake, power chip, clock, sound) |
 | [1.1](https://github.com/PopaSpinka/HaloWatch/releases/tag/v1.1) | Always On and sleep (wake by touch, BOOT or picking the watch up), steadier motion, smoother dragging, BOOT puts the board to sleep (1.75C) |
 | [1.0](https://github.com/PopaSpinka/HaloWatch/releases/tag/v1.0) | First release (1.75C) |
 

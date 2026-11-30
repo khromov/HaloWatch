@@ -723,7 +723,8 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &c) {
   hc_begin(cfg.name);
   if (hc_safe_mode()) return false;
   ht_bus_begin();  // the IO expander: panel power and reset — before the display; the board revision
-  // SH8601 (V1) — at the clock of Waveshare's examples: 80 MHz has only been tested on the CO5300 (V2)
+  // SH8601 (V1) — at the clock of Waveshare's examples: 80 MHz has only been tested on the CO5300 (V2), where it is
+  // above the datasheet's 50 MHz (Halo.h: HaloConfig.bus_hz)
   if (ht_rev() == HALO_REV_V1) cfg.bus_hz = min(cfg.bus_hz, (uint32_t)40000000);
   if (!hd_begin(cfg.bus_hz, cfg.buffers, cfg.brightness, ht_rev() == HALO_REV_V1 ? 0 : 16)) return hc_boot_done(), false;
   hc_stage(4);
@@ -776,7 +777,9 @@ void halo_loop() {
           (unsigned long)s.late);
     else
       LOG("%s: idle (%.0f ticks/s), update %.2f ms\n", cfg.name, s.ticks / sec, s.update_us / 1000.0f / max((uint32_t)1, s.ticks));
-    if (hp_on && s.drawn) {  // ms per drawn frame: core 1 / core 0
+    // ms per drawn frame: core 1 / core 0. (Known: the log cuts a line at 192 bytes, and this one is 190 with every
+    // part under 10 ms and less than 27.8 h on the clock — past that it loses its last characters and its line break)
+    if (hp_on && s.drawn) {
       static const char *const N[HP_PARTS] = {"text", "mask", "image", "rrect", "circle", "ring", "arc", "edge", "clear", "-"};
       char line[280];
       int n = snprintf(line, sizeof(line), "%s prof ms/frame (core1/core0):", cfg.name);

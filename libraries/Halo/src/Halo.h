@@ -41,7 +41,11 @@
 struct HaloConfig {
   const char *name = "halo";  // "<name> start" in the log and the start of the fps line
   uint8_t brightness = 180;   // 0..255
-  uint32_t bus_hz = 80000000; // display bus: 80 MHz — the whole screen in ~8.2 ms (V1: capped at 40 MHz)
+  // Display bus: 80 MHz — the whole screen in ~8.2 ms. That is above what the CO5300's datasheet allows for pixels
+  // over 4-wire QSPI (50 MHz; the SH8601's examples run at 40): it works on the one V2 board this was developed on,
+  // as it did on the round 1.75C, and is not guaranteed. The ESP32-S3 makes 80 MHz / n, so the next step down is
+  // 40000000 — twice the bus time, heavy frames then go behind the scan more often. V1 is capped at 40 MHz
+  uint32_t bus_hz = 80000000;
   uint8_t buffers = 3;        // DMA buffers of 12 KB of internal memory each
   bool two_cores = true;      // wide bands are drawn by both cores
   bool touch = true;
@@ -227,7 +231,9 @@ void halo_fade_circle(float cx, float cy, float r, float k);
 // ---------- Glyphs and icons (assets are made by tools/halo_assets.py) ----------
 // Mask: 4 bits per pixel (0..15), a row is (w+1)/2 bytes, the left pixel is the high 4 bits. A font glyph and a
 // one-color icon are the same thing (the icon is colored when drawn). ext — the first and last non-empty column of
-// each row: empty parts are not iterated. Pixels are addressable — so a mask can be scaled smoothly.
+// each row: empty parts are not iterated. Pixels are addressable — so a mask can be scaled smoothly. The columns in
+// ext are bytes: a mask or an image wider than 256 px would lose what is right of column 255 (nothing checks it,
+// tools/halo_assets.py included; the widest asset here is 87 px, and halo_text_arc clamps its own).
 struct HaloMask {
   int16_t w, h;
   int16_t ox, oy, adv;  // for glyphs: offset from the pen (oy — from the top of the line), pen advance

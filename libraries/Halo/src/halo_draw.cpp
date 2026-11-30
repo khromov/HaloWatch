@@ -570,7 +570,8 @@ static void make_lut(uint16_t lut[16], const Paint &P, uint32_t bg) {
   }
 }
 
-// A zero mask row — in place of rows beyond the mask's edge (masks are up to 512 pixels wide)
+// A zero mask row — in place of rows beyond the mask's edge (long enough for a mask 512 pixels wide; ext, a byte per
+// column number, limits masks to 256 — Halo.h)
 static const uint8_t ZERO[257] = {0};
 
 // The part of a mask row that has anything in it (ext); e0 > e1 — empty

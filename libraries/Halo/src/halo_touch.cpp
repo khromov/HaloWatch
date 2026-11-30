@@ -21,6 +21,9 @@
 // bit 0 in 0x30).
 // The power chip's TS pin is not connected to a temperature sensor on this board: its measurement is turned off (as in
 // Waveshare's 90_axp2101_pmu example), otherwise charging may not start.
+// Not done (a known gap): nothing switches the watch off on a low battery. The firmware only shows the percent; the
+// cell is guarded by the AXP2101's own power-off threshold alone, left at its default (register 0x24 = 0: 2.6 V on the
+// system rail) — low for a Li-ion cell that is left there.
 #include "halo_internal.h"
 
 #include <driver/gpio.h>
