@@ -112,6 +112,7 @@ static uint32_t sleep_ms;
 static int64_t asleep_at_us;
 static uint8_t woke;
 static bool clock_ready;
+static uint32_t downs_at_sleep;  // the touch chip's count of touches when the sleep began (the waking one comes next)
 
 void halo_sleep(uint32_t ms) {
   req_ms = ms, req = true;
@@ -226,6 +227,13 @@ static uint8_t sleep_real() {
   for (;;) {
     const int64_t now = esp_timer_get_time(), gone_ms = (now - asleep_at_us) / 1000;
     if (sleep_ms && gone_ms >= sleep_ms) return HALO_WAKE_TIMER;
+    // The sensor's flag clears when read, and the touch task reads it too (every 100 ms of its own, also in the
+    // moments between these short sleeps): motion it took away was never seen here, and the pick-up did not wake the
+    // board. Whoever read it, a new burst is in imu_burst_us
+    if (imu_on && now >= deaf_until && motion_new()) {
+      vTaskDelay(pdMS_TO_TICKS(4));  // as in sleep_now: a finger moves the board too
+      return finger_down() ? HALO_WAKE_TOUCH : HALO_WAKE_MOTION;
+    }
     if (!on_usb_ok && now - usb_at >= 1000000) {
       usb_at = now;
       if (ht_usb_check()) return WAKE_USB;
@@ -265,6 +273,8 @@ void hp_nap_poll() {
   nap_ms = 0;
   delay(30);  // the reply to the command out of the port first
   hf_cpu(false);
+  ha_sleep();
+  const uint32_t downs0 = ht_touch_downs();
   const int64_t t0 = esp_timer_get_time();
   uint8_t w = 0;
   for (;;) {
@@ -274,7 +284,7 @@ void hp_nap_poll() {
     if (w && w != HALO_WAKE_TIMER) break;
     w = 0;
   }
-  if (w == HALO_WAKE_TOUCH) hu_swallow_touch();
+  if (w == HALO_WAKE_TOUCH) hu_swallow_touch(downs0), ht_kick();
   if (w == HALO_WAKE_BOOT) hf_swallow_boot();
   LOG("power: nap %.1f s, %s\n", (esp_timer_get_time() - t0) / 1e6f, w ? (w == HALO_WAKE_BOOT ? "woke by BOOT" : "woke by touch")
                                                                          : "timer");
@@ -287,7 +297,9 @@ void hp_frame_end() {
   woke = 0;
   if (req) {
     req = false, wake_req = false;
-    if (!asleep) asleep_at_us = esp_timer_get_time(), boot_armed = touch_armed = false, ht_touch_low_power(true);
+    if (!asleep)
+      asleep_at_us = esp_timer_get_time(), boot_armed = touch_armed = false, downs_at_sleep = ht_touch_downs(),
+      ht_touch_low_power(true);
     sleep_ms = req_ms, asleep = true;
   }
   const bool wake_now = wake_req;
@@ -300,9 +312,12 @@ void hp_frame_end() {
   if (!finger) touch_armed = true;
   uint8_t w = 0;
   bool real = false;  // it was a real sleep that ended
-  if (sleep_ms && gone_ms >= sleep_ms) w = HALO_WAKE_TIMER;
+  // The wake command first: on the frame of Always On's minute timer it used to be taken for that timer, and the watch
+  // went back to sleep
+  if (wake_now) w = HALO_WAKE_TOUCH;
+  else if (sleep_ms && gone_ms >= sleep_ms) w = HALO_WAKE_TIMER;
   else if (boot_armed && !boot_up) w = HALO_WAKE_BOOT;
-  else if ((touch_armed && finger) || wake_now) w = HALO_WAKE_TOUCH;
+  else if (touch_armed && finger) w = HALO_WAKE_TOUCH;
   else if (motion_new()) w = HALO_WAKE_MOTION;
   if (w) {
     LOG("sleep: %.1f s up (USB or held), woke by %s\n", gone_ms / 1000.0f, wake_name(w));
@@ -335,6 +350,6 @@ void hp_frame_end() {
   ht_pwr_drop();  // a PWR press during the sleep is not a press either (before "asleep" goes: no gap for the poll)
   asleep = false, woke = w;
   ht_touch_low_power(false, !touched && w != HALO_WAKE_TIMER);
-  if (touched) hu_swallow_touch(), ht_kick();  // a report read now: the chip's setting goes out after it
+  if (touched) hu_swallow_touch(downs_at_sleep), ht_kick();  // a report read now: the chip's setting goes out after it
   if (w == HALO_WAKE_BOOT) hf_swallow_boot();
 }

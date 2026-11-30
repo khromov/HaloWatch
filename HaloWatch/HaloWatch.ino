@@ -92,8 +92,10 @@ static void cmd_time(const char *a) {
     struct tm t = {};
     t.tm_year = Y - 1900, t.tm_mon = M - 1, t.tm_mday = D, t.tm_hour = h, t.tm_min = m, t.tm_sec = sec;
     const time_t v = mktime(&t);  // TZ is UTC
-    set_clock(v);
+    // The RTC first: the frame task's resync (clock_resync, after a wake-up) reads it, and with the system clock set
+    // first it could put the old time back in between
     clock_rtc = halo_rtc_write(v), clock_real = true;
+    set_clock(v);
     LOG("clock: set, RTC %s\n", clock_rtc ? "written" : "NOT written");
   } else if (*a) {
     LOG("time YYYY-MM-DD HH:MM[:SS]\n");

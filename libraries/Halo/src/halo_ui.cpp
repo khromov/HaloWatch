@@ -130,14 +130,17 @@ static volatile bool touch_on = true;
 static bool raw_was, touch_blocked;
 // A touch woke the board (halo_power.cpp): not a press until the finger is lifted. 1 — the finger has yet to show up:
 // after a real sleep its first report is still being read over I2C when the first frame runs, and "no finger" there
-// was taken for "lifted" — the same touch then came through as a press a frame later. 2 — seen, until it lifts. If it
-// never shows up (a tap shorter than the wake-up), it is forgotten after SWALLOW_US
+// was taken for "lifted" — the same touch then came through as a press a frame later. 2 — seen, until it lifts.
+// Which touch is the waking one is counted (ht_touch_downs: the first touch-down since the sleep began), not taken
+// from what one frame sees: the first frames after a wake can wait 50–180 ms (the panel's 15 Hz TE, Sleep Out), long
+// enough for a quick waking tap to come and go unseen — "not seen yet" then lasted until the time-out and swallowed
+// the next, real touch. A tap that never shows up at all is forgotten after SWALLOW_US
 #define SWALLOW_US 250000
 static uint8_t swallow;
-static uint32_t swallow_at;
+static uint32_t swallow_at, swallow_downs;
 
-void hu_swallow_touch() {
-  swallow_at = (uint32_t)esp_timer_get_time(), swallow = 1;
+void hu_swallow_touch(uint32_t downs_at_sleep) {
+  swallow_at = (uint32_t)esp_timer_get_time(), swallow_downs = downs_at_sleep, swallow = 1;
 }
 
 void halo_touch_on(bool on) {
@@ -159,8 +162,11 @@ void halo_finger_update() {
   float x, y, vx, vy;
   // A dark screen and disabled touches (lock) don't see the finger; a touch while they are disabled — flag it
   const bool raw = finger_now(&x, &y, &vx, &vy);
-  if (raw && swallow) swallow = 2;
-  else if (swallow == 2 || (swallow && (uint32_t)esp_timer_get_time() - swallow_at > SWALLOW_US)) swallow = 0;
+  if (swallow) {
+    const uint32_t d = ht_touch_downs() - swallow_downs;  // touches since the sleep began: the first one woke it
+    if (raw) swallow = d <= 1 ? 2 : 0;  // the waking finger, still down — or a later touch (the waking one went unseen)
+    else if (swallow == 2 || d >= 1 || (uint32_t)esp_timer_get_time() - swallow_at > SWALLOW_US) swallow = 0;
+  }
   const bool down = raw && !swallow && halo_display_is_on() && touch_on;
   if (raw && !raw_was && !touch_on) touch_blocked = true;
   raw_was = raw;

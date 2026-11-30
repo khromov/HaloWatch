@@ -265,7 +265,9 @@ first and reset the board on every connect.
 
 On USB power the watch does not really sleep (the USB port would go quiet and the board could not be flashed): it
 dims and wakes the same way, the processor just slows down. On battery it really sleeps; plugged into USB while
-asleep, it notices within about a second and stays up from then on, so the port comes up. `usb on` makes it sleep on
+asleep, it notices within about a second and stays up from then on, so the port comes up (it looks between the motion
+sensor's polls: a sketch that doesn't start the motion sensor, `halo_motion_begin`, sleeps on until something else
+wakes it). `usb on` makes it sleep on
 USB too — for measurements only: after a long real sleep our Mac dropped the board until it was replugged.
 
 ## Project layout

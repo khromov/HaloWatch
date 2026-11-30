@@ -76,7 +76,8 @@ static void es_suspend() {
 static TaskHandle_t task;
 static volatile bool lab_off;   // power lab: held off (power audio off)
 static volatile bool running;   // I2S and the codec on (false — suspended, or not started yet)
-static volatile bool sleep_req; // the board is about to sleep for real: off now (ha_sleep)
+static volatile bool powered;   // anything on: ALDO1, I2S, the codec — also while resume() is bringing them up
+static volatile bool sleep_req; // the board is about to sleep for real: off now (ha_sleep); the task clears it
 static volatile uint32_t suspends;
 
 static void suspend() {  // the amplifier is already off
@@ -85,10 +86,11 @@ static void suspend() {  // the amplifier is already off
   ht_bus_unlock();
   i2s_channel_disable(tx);
   ht_pmu_aldo1(false);
-  running = false, suspends++;
+  running = false, powered = false, suspends++;
 }
 
 static void resume() {
+  powered = true;
   ht_pmu_aldo1(true);
   delay(5);  // the LDO up
   i2s_channel_enable(tx);  // MCLK first: the codec takes its settings with the clock running
@@ -109,6 +111,7 @@ static void audio_task(void *) {
   for (;;) {
     if (lab_off || !running) {  // off: look for sound 10 times a second (or at once on halo_audio_kick)
       if (pa) gpio_set_level((gpio_num_t)HALO_PIN_PA, 0), pa = false;
+      if (sleep_req && !powered) sleep_req = false;  // already off: nothing to do for the sleep
       if (lab_off) {
         if (running) suspend();
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
@@ -124,6 +127,10 @@ static void audio_task(void *) {
       size_t w = 0;
       for (int i = 0; i < WARMUP_MS * rate / 1000 / FRAMES + 1; i++)
         i2s_channel_write(tx, st, sizeof(st), &w, pdMS_TO_TICKS(200));
+      if (sleep_req) {  // a real sleep was asked for while it came up: off again, the amplifier never on
+        suspend(), sleep_req = false;
+        continue;
+      }
       gpio_set_level((gpio_num_t)HALO_PIN_PA, 1), pa = true, silent = 0;
       for (int i = 0; i < FRAMES; i++) st[2 * i] = st[2 * i + 1] = i < n ? mono[i] : 0;
       i2s_channel_write(tx, st, sizeof(st), &w, pdMS_TO_TICKS(200));
@@ -131,7 +138,7 @@ static void audio_task(void *) {
     }
     if (sleep_req) {  // a real sleep is coming: the amplifier, a moment for it to go quiet, then everything
       if (pa) gpio_set_level((gpio_num_t)HALO_PIN_PA, 0), pa = false, vTaskDelay(pdMS_TO_TICKS(20));
-      suspend();
+      suspend(), sleep_req = false;
       continue;
     }
     if (vol_dirty) {
@@ -215,11 +222,14 @@ uint32_t ha_suspends() {
 
 // halo_power.cpp, before a real sleep: everything off now. The SUSPEND_MS countdown runs only while the board is awake:
 // paused and put to sleep (BOOT) within those 3 s, the codec, I2S and ALDO1 stayed on through the whole sleep. (While
-// sound plays this is not reached: the sketch holds the board awake.) Waits for the task to do it, 100 ms at most
+// sound plays this is not reached: the sketch holds the board awake.) Waits for the task to do it, 400 ms at most. It
+// looks at "powered", not "running": while resume() is bringing the sound up "running" is still false, and a sleep
+// asked for then used to find nothing to switch off. The request stays until the task has acted on it (it used to be
+// withdrawn after 100 ms, which the warm-up, the first write and the amplifier's 20 ms could outlast)
 void ha_sleep() {
-  if (!task || !running) return;
+  if (!task || !powered) return;
   sleep_req = true;
   halo_audio_kick();
-  for (int i = 0; i < 50 && running; i++) delay(2);
-  sleep_req = false;
+  for (int i = 0; i < 200 && powered; i++) delay(2);
+  if (powered) LOG("audio: still on as the board goes to sleep\n");
 }

@@ -146,8 +146,8 @@ static void report() {
   const float sec = t_prev ? (t - t_prev) / 1e6f : 0;
   if (pmu) {
     if (!adc_on) {  // VBUS, VSYS and die temperature channels too (halo_touch.cpp turns on only the battery's)
-      halo_i2c_write(pmu, 0x30, pmu_r(0x30) | 0x1C);
-      adc_on = true;
+      uint8_t v;  // a checked read: 0 from a failed one would have switched the battery's channel off
+      if (halo_i2c_read(pmu, 0x30, &v, 1) && halo_i2c_write(pmu, 0x30, v | 0x1C)) adc_on = true;
       delay(200);  // the first conversions (20 ms was not enough: 0 V and a die at 385 C)
     }
     const uint8_t s1 = pmu_r(0x00), s2 = pmu_r(0x01), lim = pmu_r(0x16) & 7, dc = pmu_r(0x80), ldo = pmu_r(0x90);

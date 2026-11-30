@@ -531,7 +531,9 @@ static void frame_task(void *) {
     // The finger is taken (the average "compute → show" + 8 ms) before the frame is shown: the step is as even as the
     // frames', and almost always falls between two touch reports (they come every ~10 ms, not in step with the
     // screen). The average, not the current value: otherwise the step would wander with the frame's cost
-    lead_avg += (constrain((int32_t)(show_t - p0), 0, 50000) - lead_avg) * 0.05f;
+    // Only while the panel refreshes at its normal rate: in Always On's Idle Mode (15 Hz) every tick is ~67 ms ahead,
+    // the average crept up to 50 ms, and for a second after waking the finger was taken ~34 ms too early
+    if (next_per && next_per < 25000) lead_avg += (constrain((int32_t)(show_t - p0), 0, 50000) - lead_avg) * 0.05f;
     hf_finger_t = show_t - (uint32_t)(lead_avg + 8000);
     // Virtual time — while paused, only by steps (exactly 1/60 s)
     float dt = constrain((int32_t)(show_t - show_prev) / 1e6f, 0.001f, 0.1f);
