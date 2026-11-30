@@ -144,6 +144,9 @@ i2c_master_dev_t *ht_dev(int which) {  // power lab: 0 — touch, 1 — AXP2101,
   return which == 0 ? dev : which == 1 ? pmu : exio;  // chip would not answer one)
 }
 
+static volatile int8_t lp_want = -1;  // touch chip 0xFE to write after the next report (−1 — nothing pending)
+static bool reg_write(i2c_master_dev_handle_t d, uint8_t r, uint8_t v);
+
 static void touch_task(void *) {
   static uint32_t exio_at;
   for (;;) {
@@ -169,6 +172,12 @@ static void touch_task(void *) {
       continue;
     }
     const int x = (b[1] & 0x0F) << 8 | b[2], y = (b[3] & 0x0F) << 8 | b[4];
+    const int8_t lp = lp_want;
+    if (lp >= 0) {  // a pending setting: the chip is awake now
+      ht_bus_lock();
+      if (reg_write(dev, 0xFE, (uint8_t)lp)) lp_want = -1;
+      ht_bus_unlock();
+    }
     const HaloTouchSample s = {(int16_t)constrain(x, 0, HALO_W - 1), (int16_t)constrain(y, 0, HALO_H - 1), t};
     portENTER_CRITICAL(&hist_mux);
     hist_head = (hist_head + 1) % HIST;
@@ -250,6 +259,42 @@ bool ht_bus_begin() {
   return true;
 }
 
+// Touch chip settings — at start and after a reset of the chip (power lab). A report on every touch frame while the
+// finger is on the screen (not only on changes: otherwise a finger held still would be "released" by the silence
+// after 60 ms). CST820: low_power — its own low-power scan after 2 s without a touch (0xF9 = 2 s, 0xFE = 0; the chip
+// comes out of reset with 0xFE = 1, never). It then scans slowly and does not answer I2C until touched; the touch that
+// wakes it still raises INT (the task reads only on INT). FT3168 (V1, untested): left as it comes
+void ht_touch_setup(bool low_power) {
+  if (!dev) return;
+  if (rev == HALO_REV_V1) {
+    halo_i2c_write(dev, 0xA4, 0x01);
+    return;
+  }
+  halo_i2c_write(dev, 0xFA, 0x40);
+  halo_i2c_write(dev, 0xF9, 0x02);
+  halo_i2c_write(dev, 0xFE, low_power ? 0x00 : 0x01);
+}
+
+// The low-power scan only while the board sleeps (halo_power.cpp): in it the chip notices a touch late, and a light,
+// quick swipe was sometimes missed — while the screen is in use it scans at full rate. Switching it on: the chip is
+// scanning at full rate and answers at once. Off: in its low-power scan it does not answer I2C, so it is written after
+// the next report the task reads (the chip is awake then: it has just seen a touch)
+
+void ht_touch_low_power(bool on) {
+  if (!dev || rev != HALO_REV_V2) return;
+  if (on) lp_want = -1, halo_i2c_write(dev, 0xFE, 0x00);
+  else lp_want = 0x01;
+}
+
+// AXP2101 ALDO1 (A3V3: the codec's analog supply and the mic) — on only while sound runs (halo_audio.cpp)
+void ht_pmu_aldo1(bool on) {
+  if (!pmu) return;
+  ht_bus_lock();
+  const uint8_t v = pmu_reg(0x90);
+  reg_write(pmu, 0x90, on ? v | 0x01 : v & ~0x01);
+  ht_bus_unlock();
+}
+
 bool ht_begin() {
   if (!bus) return false;
   i2c_device_config_t dc = {};
@@ -259,10 +304,8 @@ bool ht_begin() {
   if (tp_addr) {
     dc.device_address = tp_addr;
     found = i2c_master_bus_add_device(bus, &dc, &dev) == ESP_OK;
-    // A report on every touch frame while the finger is on the screen (not only on changes: otherwise a finger held
-    // still would be "released" by the silence after 60 ms)
-    if (found && rev == HALO_REV_V2) reg_write(dev, 0xFA, 0x40);
-    if (found && rev == HALO_REV_V1) reg_write(dev, 0xA4, 0x01);
+    if (!found) dev = nullptr;
+    ht_touch_setup(false);  // full scan; the low-power one only in sleep
   }
   // Power chip: interrupts for a short and a long PWR press (register 0x41, bits 3 and 2); clear the old flags
   dc.device_address = 0x34;
@@ -277,6 +320,12 @@ bool ht_begin() {
     const uint8_t ts = pmu_reg(0x50);
     reg_write(pmu, 0x50, (ts & 0xF0) | 0x10);
     reg_write(pmu, 0x30, pmu_reg(0x30) & ~0x02);
+    // Rails with nothing on them (schematic: only DCDC1 → VCC3V3 and ALDO1 → A3V3 are wired; DCDC2–4 have no
+    // inductor, ALDO2–4 go to test pads, BLDO1–2, CPUSLDO and DLDO1–2 to nothing) — off. The chip comes up with them
+    // all on (0x80 = 0x0F, 0x90 = 0xFF, 0x91 = 0x01). ALDO1 too, until the first sound (halo_audio.cpp)
+    reg_write(pmu, 0x80, pmu_reg(0x80) & ~0x0E);  // DCDC2, DCDC3, DCDC4 (bit 0 — DCDC1 — stays)
+    reg_write(pmu, 0x90, 0x00);                   // ALDO1–4, BLDO1–2, CPUSLDO, DLDO1
+    reg_write(pmu, 0x91, pmu_reg(0x91) & ~0x01);  // DLDO2
   } else {
     pmu = nullptr;
   }

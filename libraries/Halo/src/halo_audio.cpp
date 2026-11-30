@@ -6,9 +6,15 @@
 // MCLK = 256·fs (the same for 16,000…48,000 Hz), 16-bit format, DAC and output power, volume — register 0x32.
 //
 // The sketch supplies the sound: the audio task (core 0) calls fill(buf, n) — n mono samples; returning fewer than n
-// means silence from there on. Once silence lasts longer than 150 ms the amplifier is off (the speaker doesn't hiss),
-// the task sleeps and the DMA sends zeros on its own. The DMA buffer is 6 × 256 frames (~70 ms at 22,050 Hz): a write
-// to flash (settings) briefly stops the tasks running from flash, and the sound plays on from the buffer meanwhile.
+// means silence from there on. Once silence lasts longer than 150 ms the amplifier is off (the speaker doesn't hiss)
+// and the DMA sends zeros on its own. The DMA buffer is 6 × 256 frames (~70 ms at 22,050 Hz): a write to flash
+// (settings) briefly stops the tasks running from flash, and the sound plays on from the buffer meanwhile.
+//
+// Power: after SUSPEND_MS of silence everything is switched off — the codec to standby, the I2S channel (clocks and
+// DMA) stopped, and the codec's analog supply (AXP2101 ALDO1 → A3V3: codec AVDD and the mic; its digital side is on
+// VCC3V3, so it stays on the I2C bus). The task then looks for sound 10 times a second, or at once on halo_audio_kick.
+// Sound again: ALDO1 on, I2S on, the codec set up from reset, ~60 ms of zeros, and only then the amplifier — the DAC
+// powering up is not heard as a pop. ALDO1 is off from the start until the first sound (halo_touch.cpp).
 #include "halo_internal.h"
 
 #include <driver/gpio.h>
@@ -62,26 +68,77 @@ static void es_suspend() {
   es_w(0x0D, 0xFA), es_w(0x15, 0x00), es_w(0x37, 0x08), es_w(0x45, 0x01);
 }
 
-// Power lab: audio stopped (I2S off, codec in standby) — the task only sleeps
-static volatile bool lab_off;
+#define SUSPEND_MS 3000  // this long silent — the codec, I2S and ALDO1 off
+#define WARMUP_MS 60     // after the codec comes back: zeros before the amplifier goes on
+
+static TaskHandle_t task;
+static volatile bool lab_off;   // power lab: held off (power audio off)
+static volatile bool running;   // I2S and the codec on (false — suspended)
+static volatile uint32_t suspends;
+
+static void suspend() {  // the amplifier is already off
+  ht_bus_lock();
+  es_suspend();
+  ht_bus_unlock();
+  i2s_channel_disable(tx);
+  ht_pmu_aldo1(false);
+  running = false, suspends++;
+}
+
+static void resume() {
+  ht_pmu_aldo1(true);
+  delay(5);  // the LDO up
+  i2s_channel_enable(tx);  // MCLK first: the codec takes its settings with the clock running
+  ht_bus_lock();
+  es_setup();
+  ht_bus_unlock();
+  vol_dirty = false, running = true;
+}
+
+void halo_audio_kick() {
+  if (task) xTaskNotifyGive(task);
+}
 
 static void audio_task(void *) {
   static int16_t mono[FRAMES], st[FRAMES * 2];
   bool pa = false;
-  int silent = 1 << 30;  // silent samples in a row
+  int silent = 0;  // silent samples in a row
   for (;;) {
-    if (lab_off) {
+    if (lab_off || !running) {  // off: look for sound 10 times a second (or at once on halo_audio_kick)
       if (pa) gpio_set_level((gpio_num_t)HALO_PIN_PA, 0), pa = false;
-      vTaskDelay(pdMS_TO_TICKS(10));
+      if (lab_off) {
+        if (running) suspend();
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        continue;
+      }
+      const int n = fill_cb ? fill_cb(mono, FRAMES) : 0;
+      if (n <= 0) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        continue;
+      }
+      resume();
+      memset(st, 0, sizeof(st));
+      size_t w = 0;
+      for (int i = 0; i < WARMUP_MS * rate / 1000 / FRAMES + 1; i++)
+        i2s_channel_write(tx, st, sizeof(st), &w, pdMS_TO_TICKS(200));
+      gpio_set_level((gpio_num_t)HALO_PIN_PA, 1), pa = true, silent = 0;
+      for (int i = 0; i < FRAMES; i++) st[2 * i] = st[2 * i + 1] = i < n ? mono[i] : 0;
+      i2s_channel_write(tx, st, sizeof(st), &w, pdMS_TO_TICKS(200));
       continue;
     }
-    if (vol_dirty) vol_dirty = false, es_w(0x32, vol_reg(volume));
+    if (vol_dirty) {
+      vol_dirty = false;
+      ht_bus_lock();
+      es_w(0x32, vol_reg(volume));
+      ht_bus_unlock();
+    }
     const int n = fill_cb ? fill_cb(mono, FRAMES) : 0;
     if (n <= 0) {
       silent += FRAMES;
       if (pa && silent > rate * 15 / 100) gpio_set_level((gpio_num_t)HALO_PIN_PA, 0), pa = false;
-      if (!pa) {  // quiet: the DMA sends zeros on its own (auto_clear), the task sleeps
-        vTaskDelay(pdMS_TO_TICKS(10));
+      if (!pa) {  // quiet: the DMA sends zeros on its own (auto_clear); long enough — everything off
+        if (silent > rate / 1000 * SUSPEND_MS) suspend();
+        else ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10)), silent += rate / 100 - FRAMES;  // ~10 ms of silence
         continue;
       }
     } else {
@@ -102,6 +159,8 @@ bool halo_audio_begin(HaloAudioFill fill, int sample_rate) {
     return false;
   }
   rate = sample_rate, fill_cb = fill;
+  ht_pmu_aldo1(true);  // the codec's analog supply (off until the first sound)
+  delay(5);
   gpio_set_direction((gpio_num_t)HALO_PIN_PA, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t)HALO_PIN_PA, 0);
   // I2S: the clocks first (the codec needs MCLK to accept its settings)
@@ -118,7 +177,8 @@ bool halo_audio_begin(HaloAudioFill fill, int sample_rate) {
   i2s_channel_init_std_mode(tx, &sc);
   i2s_channel_enable(tx);
   es_setup();
-  xTaskCreatePinnedToCore(audio_task, "halo_audio", 3072, nullptr, 5, nullptr, 0);
+  running = true;
+  xTaskCreatePinnedToCore(audio_task, "halo_audio", 3072, nullptr, 5, &task, 0);
   LOG("audio: ES8311 ok, %d Hz\n", rate);
   return true;
 }
@@ -131,18 +191,15 @@ int halo_audio_get_volume() {
   return volume;
 }
 
-// Power lab: on < 0 — only ask. Returns: −1 — audio never started, 0 — stopped by the lab, 1 — running
+// Power lab: on < 0 — only ask. Returns: −1 — audio never started, 0 — off (held by the lab, or suspended after
+// silence), 1 — running
 int ha_lab_audio(int on) {
   if (!tx) return -1;
-  if (on == 0 && !lab_off) {
-    lab_off = true;
-    delay(30);  // the task is out of its write and sleeping
-    es_suspend();
-    i2s_channel_disable(tx);
-  } else if (on > 0 && lab_off) {
-    i2s_channel_enable(tx);
-    es_setup();
-    lab_off = false;
-  }
-  return lab_off ? 0 : 1;
+  if (on == 0 && !lab_off) lab_off = true, halo_audio_kick(), delay(50);  // the task suspends it
+  else if (on > 0 && lab_off) lab_off = false, halo_audio_kick();
+  return running ? 1 : 0;
+}
+
+uint32_t ha_suspends() {
+  return suspends;
 }

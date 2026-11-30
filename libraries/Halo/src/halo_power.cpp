@@ -6,7 +6,8 @@
 // (after halo_motion_begin), a timer. The next update sees halo_woke().
 // Motion on the AMOLED-1.8: the sensor's INT1 goes only to the IO expander, whose own INT reaches no GPIO — so it
 // cannot wake the chip. It is polled instead: every 100 ms by the touch task while awake, and in sleep by a timer
-// every MOTION_POLL_MS (a wake-up of ~1 ms: read the expander, sleep on if INT1 has not flipped).
+// every motion_poll_ms (250 ms; command motion poll N): a short wake-up — read the expander, sleep on if INT1 has not
+// flipped. The command motion shows how long those wake-ups keep the chip up.
 // On USB power, or while someone holds halo_stay_awake (Wi-Fi), the board only pretends: a really sleeping board
 // leaves the USB port silent and cannot be flashed. The same wake-ups are then watched once a frame, the CPU at 80 MHz.
 // Time during sleep is counted by the RTC slow clock. The default one, the slow RC oscillator (~140 kHz), ran 0.54 %
@@ -26,7 +27,8 @@ static volatile uint32_t imu_edges;
 // The board wakes on motion only after lying still: pressing BOOT or putting it down in a hand moves it too. A burst
 // starts with an edge after at least SETTLE_US of quiet; motion wakes only if a burst started after the sleep did
 #define SETTLE_US 1500000
-#define MOTION_POLL_MS 250
+static volatile uint32_t motion_poll_ms = 250;
+static volatile uint32_t polls, poll_us;  // motion polls in real sleep and the time awake in them (entry + after wake)
 static volatile int64_t imu_last_us = -SETTLE_US, imu_burst_us = -SETTLE_US;
 static int imu_level = -1;  // INT1 as last read from the expander
 static portMUX_TYPE imu_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -85,9 +87,11 @@ bool halo_motion_begin(int mg) {
   halo_i2c_write(imu, 0x02, 0x40 | 0x08);  // CTRL1: INT1 output on
   imu_level = -1, imu_on = true;
   hp_motion_poll(ht_exio());
-  halo_command("motion", [](const char *) {
-    LOG("motion: %lu edges, INT1 %d, last burst %.1f s ago\n", (unsigned long)imu_edges, imu_level,
-        (esp_timer_get_time() - imu_burst()) / 1e6f);
+  halo_command("motion", [](const char *a) {
+    if (!strncmp(a, "poll", 4)) motion_poll_ms = constrain(atoi(a + 4), 50, 5000);
+    LOG("motion: %lu edges, INT1 %d, last burst %.1f s ago; in sleep polled every %lu ms: %lu polls, %.0f us awake each\n",
+        (unsigned long)imu_edges, imu_level, (esp_timer_get_time() - imu_burst()) / 1e6f, (unsigned long)motion_poll_ms,
+        (unsigned long)polls, polls ? (float)poll_us / polls : 0.0f);
   });
   LOG("motion: wake-on-motion %d mg (QMI8658 INT1 on the IO expander, polled)%s\n", mg,
       done ? "" : ", settings NOT confirmed");
@@ -164,9 +168,10 @@ static bool motion_new() {  // the board was lying still, and then it moved — 
   return imu_on && imu_burst() > asleep_at_us;
 }
 
-// One light sleep; motion — whether to look at the motion sensor (a timer every MOTION_POLL_MS: its INT1 cannot wake
+// One light sleep; motion — whether to look at the motion sensor (a timer every motion_poll_ms: its INT1 cannot wake
 // the chip). 0 — woke only to look, and nothing moved. The log line is the caller's: some wake-ups are internal
 static uint8_t sleep_now(uint32_t ms, bool motion) {
+  const int64_t t_in = esp_timer_get_time();
   clock_prepare();
   ht_bus_lock();  // the touch task is not in the middle of an I2C transfer
   const gpio_num_t tp = (gpio_num_t)HALO_PIN_TP_INT, boot = (gpio_num_t)HALO_PIN_BOOT;
@@ -177,11 +182,14 @@ static uint8_t sleep_now(uint32_t ms, bool motion) {
   gpio_intr_disable(tp);
   gpio_wakeup_enable(tp, GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable(boot, GPIO_INTR_LOW_LEVEL);
-  const bool poll = motion && (!ms || ms > MOTION_POLL_MS);
-  if (poll) ms = MOTION_POLL_MS;
+  const uint32_t pm = motion_poll_ms;
+  const bool poll = motion && (!ms || ms > pm);
+  if (poll) ms = pm;
   esp_sleep_enable_gpio_wakeup();
   if (ms) esp_sleep_enable_timer_wakeup(ms * 1000ull);
+  const int64_t t_sleep = esp_timer_get_time();
   esp_light_sleep_start();
+  const int64_t t_wake = esp_timer_get_time();
   // Who woke us — at once (a touch pulse is short)
   const int lb = gpio_get_level(boot);
   const esp_sleep_wakeup_cause_t c = esp_sleep_get_wakeup_cause();
@@ -194,6 +202,7 @@ static uint8_t sleep_now(uint32_t ms, bool motion) {
   if (w == HALO_WAKE_TIMER && poll) {  // woke to look at the sensor
     const uint32_t e0 = imu_edges;
     hp_motion_poll(ht_exio());
+    polls++, poll_us += (uint32_t)((t_sleep - t_in) + (esp_timer_get_time() - t_wake));
     if (imu_edges == e0) return 0;
     w = HALO_WAKE_MOTION;
   }
@@ -248,6 +257,7 @@ void hp_nap_poll() {
   if (!ms) return;
   nap_ms = 0;
   delay(30);  // the reply to the command out of the port first
+  hf_cpu(false);
   const int64_t t0 = esp_timer_get_time();
   uint8_t w = 0;
   for (;;) {
@@ -263,21 +273,14 @@ void hp_nap_poll() {
                                                                          : "timer");
 }
 
-// Staying up while "asleep" (USB power, held awake, BOOT or a finger still down): the CPU at 80 MHz — those frames
-// only look for a wake-up — and the clock it had back with the wake-up. Idle at 240 MHz the ESP32-S3 draws ~11 mA
-// more than at 80 (datasheet, Modem-sleep table, WAITI). APB stays at 80 MHz: SPI, I2C, I2S and USB are not affected
-static uint32_t slow_from;  // MHz before (0 — not slowed)
-
-static void cpu_slow(bool on) {
-  if (on && !slow_from && getCpuFrequencyMhz() > 80) slow_from = getCpuFrequencyMhz(), setCpuFrequencyMhz(80);
-  else if (!on && slow_from) setCpuFrequencyMhz(slow_from), slow_from = 0;
-}
-
+// Staying up while "asleep" (USB power, held awake, BOOT or a finger still down): those frames only look for a
+// wake-up, nothing is drawn — the frame engine drops the CPU to 80 MHz by itself (halo_frame.cpp: hf_cpu). Before a
+// real sleep it is dropped at once: the wake-ups in it (motion polls) then run at 80 MHz too
 void hp_frame_end() {
   woke = 0;
   if (req) {
     req = false, wake_req = false;
-    if (!asleep) asleep_at_us = esp_timer_get_time(), boot_armed = touch_armed = false;
+    if (!asleep) asleep_at_us = esp_timer_get_time(), boot_armed = touch_armed = false, ht_touch_low_power(true);
     sleep_ms = req_ms, asleep = true;
   }
   const bool wake_now = wake_req;
@@ -300,19 +303,17 @@ void hp_frame_end() {
     const bool usb = !b.ok || b.usb;  // no data yet — as on USB: stay up
     // Really asleep: nobody holds the board up, it is not on USB (or allowed), BOOT and the finger are up
     if (!holds && (!usb || on_usb_ok) && boot_up && !finger) {
+      hf_cpu(false);
       w = sleep_real();
       LOG("sleep: %.1f s, woke by %s\n", (esp_timer_get_time() - asleep_at_us) / 1e6f, wake_name(w));
-    } else {
-      cpu_slow(true);
-      if (usb && !on_usb_ok && !told_usb) {
-        told_usb = true;
-        LOG("sleep: on USB power — staying up at 80 MHz, waking the same way (halo_sleep_on_usb to really sleep)\n");
-      }
+    } else if (usb && !on_usb_ok && !told_usb) {
+      told_usb = true;
+      LOG("sleep: on USB power — staying up (80 MHz once still), waking the same way (halo_sleep_on_usb to really sleep)\n");
     }
   }
   if (!w) return;
-  cpu_slow(false);
   asleep = false, woke = w;
+  ht_touch_low_power(false);
   if (w == HALO_WAKE_TOUCH) hu_swallow_touch();
   if (w == HALO_WAKE_BOOT) hf_swallow_boot();
 }

@@ -254,7 +254,30 @@ struct Stats {
 static Stats stats, report;
 static uint32_t hp_report[2][HP_PARTS];
 static volatile bool report_ready;
-static volatile int bright_req = -1, power_req = -1;
+static volatile int bright_req = -1, power_req = -1, idle_req = -1;
+
+// ---------- CPU clock: full speed while frames are drawn, 80 MHz while nothing moves ----------
+// The prebuilt Arduino core has ESP-IDF power management compiled out (no DFS, no automatic light sleep), so the
+// engine scales the clock itself. Idle at 240 MHz the ESP32-S3 draws ~11 mA more than at 80 (datasheet, WAITI), and a
+// still screen only runs update once a frame (~0.2 ms at 240 MHz, ~0.6 ms at 80). After CPU_IDLE_FRAMES frames with
+// nothing to draw — 80 MHz; a frame with something to draw goes back to full speed before its first band (the switch
+// takes microseconds). APB stays at 80 MHz either way: SPI, I2C, I2S and USB are not affected. halo_cpu_scaling(false)
+// (the power lab's power cpu N) leaves the clock alone
+#define CPU_IDLE_FRAMES 30
+static volatile bool cpu_scaling = true;
+static uint32_t cpu_fast;  // MHz at start
+static int idle_frames;
+
+void hf_cpu(bool fast) {
+  if (!cpu_scaling || !cpu_fast) return;
+  const uint32_t want = fast ? cpu_fast : 80;
+  if (getCpuFrequencyMhz() != want) setCpuFrequencyMhz(want);
+}
+
+void halo_cpu_scaling(bool on) {
+  cpu_scaling = on, idle_frames = 0;
+  if (on) hf_cpu(true);
+}
 static volatile bool disp_on = true, boot_cmd;
 static int16_t split[HALO_BANDS];
 // When the band was last split (frame number): an old split point belongs to another picture (the screen stood still,
@@ -323,6 +346,7 @@ static void lab_fill_band() {  // the band in one colour (display byte order)
 }
 
 static void frame_task(void *) {
+  cpu_fast = getCpuFrequencyMhz();
   for (auto &c : band_cost) c = 300;
   us_per_px = 4e6f / cfg.bus_hz;
   chords();
@@ -365,13 +389,17 @@ static void frame_task(void *) {
     }
     if (bright_req >= 0) hd_set_brightness(bright_req), bright_req = -1;
     if (power_req >= 0) hd_set_power(power_req), power_req = -1;
+    if (idle_req >= 0) hd_command(idle_req ? 0x39 : 0x38), idle_req = -1;
 
     int16_t fx0[HALO_BANDS], fx1[HALO_BANDS];
+    bool work = false;
     portENTER_CRITICAL(&dmg_mux);
     memcpy(fx0, dmg_x0, sizeof(fx0));
     memcpy(fx1, dmg_x1, sizeof(fx1));
-    for (int b = 0; b < HALO_BANDS; b++) dmg_x0[b] = HALO_W, dmg_x1[b] = -1;
+    for (int b = 0; b < HALO_BANDS; b++) work |= dmg_x0[b] <= dmg_x1[b], dmg_x0[b] = HALO_W, dmg_x1[b] = -1;
     portEXIT_CRITICAL(&dmg_mux);
+    if (work) idle_frames = 0, hf_cpu(true);  // something to draw — full speed before the first band
+    else if (++idle_frames == CPU_IDLE_FRAMES) hf_cpu(false);
 
     const uint32_t t0 = trace_now();
     int bands = 0, px = 0;
@@ -616,6 +644,10 @@ uint32_t hf_lab_drawn() {
 
 void halo_display_on(bool on) {
   disp_on = on, power_req = on;
+}
+
+void halo_display_idle(bool on) {
+  idle_req = on;
 }
 
 bool halo_display_is_on() {

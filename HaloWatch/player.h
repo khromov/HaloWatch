@@ -428,6 +428,7 @@ static void pl_set_playing(bool on) {
   }
   pl_playing = on, mu_play = on;
   pl_pp.target = on ? 0 : 1;
+  if (on) halo_audio_kick();  // the sound switches itself off after silence: start now, not at its next look
 }
 
 static void pl_change_track(int dir) {
@@ -513,8 +514,10 @@ static void player_tick(float dt) {
   pl_pp.x += pl_pp.target > pl_pp.x ? fminf(step, pl_pp.target - pl_pp.x) : -fminf(step, pl_pp.x - pl_pp.target);
   for (int i = 0; i < 2; i++) pl_skip_t[i] = fminf(pl_skip_t[i] + dt, 9);
   pl_change_t = fminf(pl_change_t + dt, 9);
-  if (mu_n && pl_tw[pl_cur] > PL_TITLE_W && pl_change_t > 0.4f) {  // the marquee: 64 dp/s, a 4 s pause, a 96 dp gap
-    if (pl_marquee_wait > 0) pl_marquee_wait -= dt;
+  // The marquee: 64 dp/s, a 4 s pause, a 96 dp gap. Paused — it finishes the pass it is in and rests at the start: a
+  // title scrolling forever kept the screen redrawing ~30 times a second with nothing playing
+  if (mu_n && pl_tw[pl_cur] > PL_TITLE_W && pl_change_t > 0.4f) {
+    if (pl_marquee_wait > 0) pl_marquee_wait -= pl_playing ? dt : 0;
     else if ((pl_marquee_x += dt * 64 * DP) >= pl_tw[pl_cur] + 96 * DP) pl_marquee_x = 0, pl_marquee_wait = 4;
   } else {
     pl_marquee_x = 0;

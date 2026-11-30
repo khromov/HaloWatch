@@ -10,9 +10,13 @@
 // While music plays the board does not really sleep (the sound needs the processor): halo_stay_awake. On USB power it
 // does not either (Halo: the USB port would go quiet and the board could not be flashed) — the same screens and
 // wake-ups, the frames just go on.
-// Commands: aod on|off (Always On, or dark when idle), idle N (s; 0 — never), sleep (Always On now), wake (as a
-// touch — only while the board stays up: on USB), usb on|off (really sleep on USB too — the port then goes quiet:
-// wake the board by hand before flashing it).
+// Always On puts the panel into its Idle Mode: 15 Hz instead of 60 and only 8 colours, so the text is drawn white
+// (dimmed by the panel's brightness) and without anti-aliasing. Next to the grey anti-aliased version it looked about
+// the same on the board and draws less; aod idle off brings that version back.
+// Commands: aod on|off (Always On, or dark when idle), aod idle on|off, idle N (s; 0 — never), sleep (Always On now),
+// wake (as a touch — only while the board stays up: on USB), usb on|off (really sleep on USB too — the port then goes
+// quiet; after a long real sleep the Mac had dropped the board for good — the motion polls wake it for a moment 4 times
+// a second, too briefly to enumerate — and only a replug brought it back: for measurements, not for flashing).
 // Included from HaloWatch.ino after player.h.
 #include <sys/time.h>
 
@@ -20,6 +24,7 @@
 #define PW_AOD_BRIGHT 40   // the panel in Always On (of 255); the text is dimmed too
 #define PW_TIME 0xB8B2A8   // Always On: the clock — a dim warm white
 #define PW_DATE 0x6A6B70   // the date — a dim cool gray, as the face's
+#define PW_IDLE_BRIGHT 28  // Always On in the panel's Idle Mode: white text, so a dimmer panel
 
 enum { PW_ACTIVE, PW_FADING, PW_AOD, PW_DARK };
 static int pw_mode = PW_ACTIVE;
@@ -28,7 +33,8 @@ static float pw_k;            // Always On brightness ramp, 0..1
 static int64_t pw_active_us;  // the last touch or motion
 static uint32_t pw_motion;
 static bool pw_held;          // halo_stay_awake held for the music
-static volatile bool pw_cmd_sleep, pw_cmd_wake, pw_aod_on = true;
+static volatile bool pw_cmd_sleep, pw_cmd_wake, pw_aod_on = true, pw_idle_mode = true;
+static bool pw_idle_on;       // the panel is in Idle Mode now
 static volatile int pw_idle_s = PW_IDLE_S;
 
 static uint32_t pw_ms_to_minute() {  // until the next minute, +30 ms to be sure it has turned
@@ -45,6 +51,7 @@ static void pw_wake(uint8_t w) {  // the screen where it was, at full brightness
   static const char *const NAMES[] = {"", "touch", "BOOT", "motion", "timer"};
   LOG("power: woke by %s\n", NAMES[w]);
   pw_mode = PW_ACTIVE, pw_bright = -1, pw_keep_lit = false, pw_active_us = esp_timer_get_time();
+  if (pw_idle_on) halo_display_idle(false), pw_idle_on = false;
   face_still(false);
   if (!halo_display_is_on()) halo_display_on(true);
   halo_spring_set(dp_power, 1);
@@ -75,6 +82,7 @@ static void power_tick(float dt) {
       } else if (dp_power.x < 0.01f) {
         if (pw_to_aod) {
           pw_mode = PW_AOD, pw_k = 0, pw_bright = 0;
+          if (pw_idle_mode) halo_display_idle(true), pw_idle_on = true;
           face_still(true);
           halo_damage_all();
         } else {
@@ -89,7 +97,7 @@ static void power_tick(float dt) {
       } else {
         if (w == HALO_WAKE_TIMER) fc_check = true;  // a new minute: face_tick sets the digits
         if (pw_k < 1) {  // Always On comes up in 0.4 s, then sleep until the next minute
-          pw_k = fminf(1, pw_k + dt / 0.4f), pw_bright = (int)lroundf(PW_AOD_BRIGHT * pw_k);
+          pw_k = fminf(1, pw_k + dt / 0.4f), pw_bright = (int)lroundf((pw_idle_on ? PW_IDLE_BRIGHT : PW_AOD_BRIGHT) * pw_k);
         } else if (!halo_asleep()) {
           halo_sleep(pw_ms_to_minute());
         }
@@ -107,8 +115,8 @@ static void power_layout() {
   static const int8_t SX[8] = {0, 5, 7, 5, 0, -5, -7, -5}, SY[8] = {-7, -5, 0, 5, 7, 5, 0, -5};
   const int i = fc_min >= 0 ? fc_min & 7 : 0;
   const HaloView v;
-  halo_roll_layout(r_date, CX + SX[i], FACE_DATE_Y + SY[i], PW_DATE, 1, &halo_black, v);
-  halo_roll_layout(r_time, CX + SX[i], FACE_TIME_Y + SY[i], PW_TIME, 1, &halo_black, v);
+  halo_roll_layout(r_date, CX + SX[i], FACE_DATE_Y + SY[i], pw_idle_on ? 0xFFFFFF : PW_DATE, 1, &halo_black, v);
+  halo_roll_layout(r_time, CX + SX[i], FACE_TIME_Y + SY[i], pw_idle_on ? 0xFFFFFF : PW_TIME, 1, &halo_black, v);
 }
 
 static void power_draw() {
@@ -118,7 +126,11 @@ static void power_draw() {
 static void power_build() {  // after halo_begin: the motion sensor is on its I2C bus
   halo_motion_begin(150);
   pw_active_us = esp_timer_get_time();
-  halo_command("aod", [](const char *a) { pw_aod_on = strcmp(a, "off") != 0, LOG("aod: %s\n", pw_aod_on ? "on" : "off"); });
+  halo_command("aod", [](const char *a) {
+    if (!strncmp(a, "idle", 4)) pw_idle_mode = strcmp(a, "idle off") != 0;
+    else pw_aod_on = strcmp(a, "off") != 0;
+    LOG("aod: %s, panel idle mode %s\n", pw_aod_on ? "on" : "off", pw_idle_mode ? "on" : "off");
+  });
   halo_command("idle", [](const char *a) { pw_idle_s = max(0, atoi(a)), LOG("idle: %d s\n", pw_idle_s); });
   halo_command("sleep", [](const char *) { pw_cmd_sleep = true; });
   // The library's sleep ends too (as a touch): otherwise it went on "pretending", the CPU at 80 MHz, until a real wake-up

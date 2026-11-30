@@ -9,7 +9,8 @@
 // USB — only an external meter; on battery — an estimate from the fuel gauge over hours (capacity × Δ% / Δt).
 //
 //   power                       report: PMU (voltages, state, rails), CPU clock and load, frame and TE rate, states
-//   power cpu 240|160|80        CPU clock (APB stays at 80 MHz: SPI, I2C, I2S and USB are not affected)
+//   power cpu 240|160|80|auto   CPU clock pinned (APB stays at 80 MHz: SPI, I2C, I2S and USB are not affected) / back
+//                               to the engine's own scaling (240 MHz while drawing, 80 MHz still: halo_frame.cpp)
 //   power panel on|off|idle|sleep|deep|cut
 //                               on — normal; off — Display Off 0x28 (what BOOT does); idle — Idle Mode 0x39 (8
 //                               colours); sleep — 0x28 + Sleep In 0x10 (boosters and oscillator stopped, TE stops);
@@ -19,9 +20,11 @@
 //                               every pixel one colour (the sketch not drawn), panel brightness B (default 255)
 //   power bright N|off          hold the panel brightness at N (0..255) / give it back to the sketch
 //   power touch sleep|on        touch chip deep sleep (CST820 0xE5 = 3) / reset and wake (touches do not work asleep)
-//   power touch auto|noauto     CST820 low-power scanning after 2 s idle (0xFE = 0) / never (0xFE = 1, as found)
+//   power touch auto|noauto     CST820 low-power scanning after 2 s idle also while awake (0xFE = 0) / only in sleep,
+//                               the default (0xFE = 1 awake: halo_touch.cpp)
 //   power frames off|on         no frames, no update, no TE interrupts (the frame task wakes once a second)
-//   power audio off|on          after music played: I2S off and the codec in standby / back
+//   power audio off|on          after music played: held off (I2S, codec, ALDO1) / back to on its own (off after 3 s
+//                               of silence, on with the next sound: halo_audio.cpp)
 //   power nap N                 real light sleep for N s, on USB too: the port drops off and comes back
 //   power pm [off]              ESP-IDF power management (DFS + automatic light sleep): try to switch it on
 //   power reg A R [V]           I2C register (hex): read, or write V
@@ -36,7 +39,7 @@ static const char *const PANEL[] = {"on", "off (0x28)", "idle mode (0x39)", "sle
                                     "power cut (EXIO1 low)"};
 static volatile int panel = P_ON, job_to;
 static uint32_t slp_in_ms;  // Sleep In sent then: Sleep Out only 120 ms later (CO5300 datasheet)
-static bool touch_asleep, touch_auto, adc_on, pm_on;
+static bool touch_asleep, touch_auto, adc_on, pm_on;  // touch_auto: the chip's own low-power scan also while awake
 static int fill = -1, bright = -1;
 
 static uint8_t pmu_r(uint8_t r) {
@@ -116,7 +119,7 @@ static void touch_set(bool on) {
   const bool v1 = ht_rev() == HALO_REV_V1;
   touch_reset();  // awake either way: in its own low-power scan the chip may not answer I2C
   if (on) {
-    halo_i2c_write(tp, v1 ? 0xA4 : 0xFA, v1 ? 0x01 : 0x40);  // a report per touch frame (halo_touch.cpp)
+    ht_touch_setup(touch_auto);  // a report per touch frame, the low-power scan as chosen (halo_touch.cpp)
   } else {
     bool ok = false;
     for (int i = 0; i < 5 && !ok; i++) {
@@ -125,7 +128,7 @@ static void touch_set(bool on) {
     }
     if (!ok) LOG("power: touch chip did not take the sleep command\n");
   }
-  touch_asleep = !on, touch_auto = false;
+  touch_asleep = !on;
 }
 
 // ---------- The report ----------
@@ -182,11 +185,11 @@ static void report() {
   LOG("power: panel %s, brightness %s%d (sketch %d), screen %s; touch %s; frames %s; audio %s%s\n", PANEL[panel],
       bright >= 0 ? "held " : "", bright >= 0 ? bright : hf_lab_sketch_bright(), hf_lab_sketch_bright(),
       halo_display_is_on() ? "on" : "off", ts, hf_lab_frames_on() ? "on" : "OFF",
-      au < 0 ? "never started" : au ? "running (I2S + codec)" : "stopped", fill >= 0 ? "; fill on" : "");
+      au < 0 ? "never started" : au ? "running (I2S + codec)" : "off (I2S, codec, ALDO1)", fill >= 0 ? "; fill on" : "");
 }
 
 static void help() {
-  LOG("power — report | cpu 240|160|80 | panel on|off|idle|sleep|deep|cut | white [B] | black [B] | fill RGB565 [B]\n");
+  LOG("power — report | cpu 240|160|80|auto | panel on|off|idle|sleep|deep|cut | white [B] | black [B] | fill RGB565 [B]\n");
   LOG("power — fill off | bright N|off | touch sleep|on|auto|noauto | frames off|on | audio off|on | nap N | pm [off]\n");
   LOG("power — reg A R [V] (I2C, hex) | reset (everything back)\n");
 }
@@ -202,10 +205,15 @@ static void cmd_power(const char *a) {
   if (!pmu) pmu = ht_dev(1), exio = ht_dev(2), tp = ht_dev(0);
   if (!*w1) return report();
   if (!strcmp(w1, "cpu")) {
+    if (!strcmp(w2, "auto")) {
+      halo_cpu_scaling(true);
+      return (void)LOG("power: cpu scaling on (240 MHz drawing, 80 MHz still)\n");
+    }
     const int f = atoi(w2);
     if (f != 80 && f != 160 && f != 240) return help();
+    halo_cpu_scaling(false);
     setCpuFrequencyMhz(f);
-    return (void)LOG("power: cpu %lu MHz\n", (unsigned long)getCpuFrequencyMhz());
+    return (void)LOG("power: cpu pinned at %lu MHz (power cpu auto — scaling again)\n", (unsigned long)getCpuFrequencyMhz());
   }
   if (!strcmp(w1, "panel")) {
     static const char *const N[] = {"on", "off", "idle", "sleep", "deep", "cut"};
@@ -236,10 +244,9 @@ static void cmd_power(const char *a) {
     if (!strcmp(w2, "auto") || !strcmp(w2, "noauto")) {  // CST820 0xFE: 1 — never its own low-power scan (as found)
       if (!tp || ht_rev() != HALO_REV_V2) return (void)LOG("power: CST820 only\n");
       // In its low-power scan the chip does not answer I2C: back to full scan by a reset (0xFE comes back as 1)
-      const bool aut = !strcmp(w2, "auto");
+      touch_auto = !strcmp(w2, "auto");
+      const bool aut = touch_auto;
       touch_set(true);
-      if (aut) halo_i2c_write(tp, 0xFE, 0x00), halo_i2c_write(tp, 0xF9, 0x02);  // low-power after 2 s idle
-      touch_auto = aut;
       return (void)LOG("power: touch chip auto low-power %s\n", aut ? "ON (after 2 s idle)" : "off (always full scan)");
     }
     if (strcmp(w2, "sleep") && strcmp(w2, "on")) return help();
@@ -282,12 +289,12 @@ static void cmd_power(const char *a) {
     return (void)LOG("power: 0x%02x reg 0x%02x = %s0x%02x\n", addr, reg, ok ? "" : "(no answer) ", v);
   }
   if (!strcmp(w1, "reset")) {
-    if (getCpuFrequencyMhz() != 240) setCpuFrequencyMhz(240);
+    halo_cpu_scaling(true);
     if (pm_on) cmd_power("pm off");
     if (!hf_lab_frames_on()) hf_lab_frames(true);
     if (panel != P_ON) panel_set(P_ON);
     if (fill >= 0 || bright >= 0) set_fill(-1, -1);
-    if (touch_asleep || touch_auto) touch_set(true);
+    if (touch_asleep || touch_auto) touch_auto = false, touch_set(true);
     if (ha_lab_audio(-1) == 0) ha_lab_audio(1);
     return (void)LOG("power: everything back to normal\n");
   }

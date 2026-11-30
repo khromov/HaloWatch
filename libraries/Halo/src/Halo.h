@@ -58,6 +58,13 @@ void halo_brightness(uint8_t level);
 // later. For a smooth brightness change — halo_brightness every frame
 void halo_display_on(bool on);
 bool halo_display_is_on();
+// The panel's Idle Mode (0x39; off — 0x38): it refreshes at 15 Hz instead of 60 and shows only 8 colours — each channel
+// fully on or off (a channel at half or more is on), so no anti-aliasing and no greys. For Always On in white text;
+// applied between frames
+void halo_display_idle(bool on);
+// The CPU clock: by default the engine runs at full speed while it draws and drops to 80 MHz after half a second with
+// nothing to draw (halo_frame.cpp). false — it leaves the clock alone (to set it yourself: setCpuFrequencyMhz)
+void halo_cpu_scaling(bool on);
 bool halo_boot_click();  // BOOT (GPIO0) pressed — in this frame, once per press (command boot — the same from the port)
 // The PWR button — read by the AXP2101 power chip (polled every 100 ms): what happened since the last call — HALO_PWR_*
 // bits. A short press — after release; a long one — after ~1.5 s, while it is still held (hold 6–10 s and the board
@@ -93,6 +100,9 @@ bool halo_rtc_write(time_t t);
 // bus. Start when sound is needed: I2S takes ~6 KB of internal memory
 typedef int (*HaloAudioFill)(int16_t *buf, int n);
 bool halo_audio_begin(HaloAudioFill fill, int sample_rate = 22050);
+// After 3 s of silence the sound switches itself off (codec, I2S, the codec's analog supply) and looks for sound 10
+// times a second; kick — look now (call when playback starts: it then begins ~60 ms later instead of up to 160)
+void halo_audio_kick();
 void halo_audio_volume(int v);  // 0..100 (codec volume; 60 — as in AmoledAudio)
 int halo_audio_get_volume();
 // Touches: off (lock) — the finger is invisible to everyone; halo_finger_blocked() — touched while they are off (once
