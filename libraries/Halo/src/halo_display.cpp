@@ -242,7 +242,8 @@ void hd_te_idle(bool on);
 // On; the boosters are up ~120 ms later. Between Sleep In and Sleep Out the panel wants 120 ms either way: a quick
 // off-on waits here (in the frame task, between frames). The picture in the panel's memory stays. After Sleep In the
 // panel wants 5 ms before any other command (both datasheets, 10h: its supplies and clocks settle)
-static bool asleep, idle;
+static bool asleep;
+static DRAM_ATTR volatile bool idle;  // the panel is in Idle Mode (0x39 sent last, not 0x38); te_isr reads it too
 static uint32_t slp_ms;  // when Sleep In or Sleep Out was sent
 
 void hd_set_power(bool on) {
@@ -323,10 +324,12 @@ static void IRAM_ATTR te_isr(void *) {
     if (halo_trace_on) halo_trace_put(TR_TE, now, 0, 0);
     portENTER_CRITICAL_ISR(&te_mux);
     // The period is taken only between adjacent signals: after sleep or a panel pause the "period" would be as long as
-    // the sleep, and the engine would stretch its pass to it (following the scan, it would wait for seconds). Up to
-    // 100 ms: in Idle Mode (Always On) the panel refreshes 15 times a second — 66.7 ms, which a 25 ms limit threw
-    // away, and the engine went on with the 60 Hz period
-    if (te_rise && now - te_rise < 100000) te_period = now - te_rise;
+    // the sleep, and the engine would stretch its pass to it (following the scan, it would wait for seconds). In
+    // Idle Mode (Always On) the panel refreshes 15 times a second — 66.7 ms, which the 25 ms limit threw away, and
+    // the engine went on with the 60 Hz period: there the limit is 100 ms. Only there: the panel finishes its frame
+    // after the command out of Idle Mode, so one more 66.7 ms interval follows it — taken for the period, it made a
+    // heavy frame begun at that TE crawl down the panel for 67 ms
+    if (te_rise && now - te_rise < (idle ? 100000u : 25000u)) te_period = now - te_rise;
     te_rise = now;
     te_count++;
     portEXIT_CRITICAL_ISR(&te_mux);
@@ -342,15 +345,14 @@ static void IRAM_ATTR te_isr(void *) {
   }
 }
 
-// Into Idle Mode and out of it. Out, the panel refreshes at its normal rate again at once, but the measured period
-// would stay Idle Mode's (66.7 ms) until two more TE have come: the frame that wakes the screen from Always On — a
-// whole screen, sent behind the scan — crawled down the panel for 67 ms instead of 17. So the normal period is kept
-// aside on the way in and put back on the way out
+// Into Idle Mode and out of it. Out, the measured period would stay Idle Mode's (66.7 ms) until two TE at the normal
+// rate have come: the frame that wakes the screen from Always On — a whole screen, sent behind the scan — crawled
+// down the panel for 67 ms instead of 17. So the normal period is kept aside on the way in and put back on the way out
 void hd_te_idle(bool on) {
   static uint32_t normal;
   portENTER_CRITICAL(&te_mux);
-  if (on) normal = te_period;
-  else if (normal) te_period = normal;
+  if (on && te_period < 25000) normal = te_period;
+  if (!on && normal) te_period = normal;
   portEXIT_CRITICAL(&te_mux);
 }
 
