@@ -9,7 +9,8 @@
 //
 // The history lives in flash (namespace "battery", key "hist": a slot per 30 min, 48 slots, and when USB was
 // unplugged), written from loop() when a slot closes or the power source changes — kept across reboots. Until the
-// clock is set from the internet nothing is recorded (the slots go by real time). Started on battery with nothing
+// clock is real (from the RTC at start, or set by the time command — not the random one the watch starts with when
+// the RTC is not set) nothing is recorded: the slots go by real time. Started on battery with nothing
 // recorded about the unplugging — it is taken from the history (the last slot on USB). Command batdemo — a made-up
 // day for screenshots (not saved); again — the real one back from flash.
 #include <Preferences.h>
@@ -57,9 +58,10 @@ static void battery_poll() {
   if (millis() - at < 5000) return;
   at = millis();
   const HaloBattery b = halo_battery();
-  if (!b.ok || !b.present || b.percent < 0 || !halo_clock_valid() || bh_demo) return;
+  if (!b.ok || !b.present || b.percent < 0 || !halo_clock_real() || bh_demo) return;
   const uint32_t now = time(nullptr), slot = now / BH_SLOT;
   bool save = false;
+  if (bh.unplug > now) bh.unplug = 0, save = true;  // unplugged "in the future": written by a clock that ran ahead
   if (slot != bh.last) {
     if (!bh.last || slot < bh.last) memset(bh.v, 0xFF, BH_N);  // the first one, or the clock went back
     else
@@ -172,8 +174,9 @@ static void battery_layout(const HaloView &v) {
   else if (b.usb)
     snprintf(bt_status, sizeof(bt_status), pct >= 99 ? "Fully charged" : "On USB, not charging"),
         snprintf(bt_detail, sizeof(bt_detail), "%.2f V", b.mv / 1000.0f);
-  else if (bh.unplug && (bh_demo || halo_clock_valid())) {
-    bt_duration(dur, sizeof(dur), (uint32_t)time(nullptr) - bh.unplug);
+  else if (bh.unplug && (bh_demo || halo_clock_real())) {
+    const uint32_t now = time(nullptr);  // the clock set back past the unplugging: 0, not "1193046 h" (it wrapped)
+    bt_duration(dur, sizeof(dur), now > bh.unplug ? now - bh.unplug : 0);
     snprintf(bt_status, sizeof(bt_status), "On battery for %s", dur);
     snprintf(bt_detail, sizeof(bt_detail), "Used %d%% since unplugged", max(0, bh.unplug_pct - pct));
   } else {
@@ -226,7 +229,7 @@ static void battery_layout(const HaloView &v) {
     bt_rect(bt_bar[i], x - 2, BT_BOT - h, x + 2, BT_BOT, 2, (s & 0x7F) <= 20 ? BT_RED : BT_GREEN, 1, v);
   }
   // Hours under the chart: every 6 hours of local time, with a faint line up through the chart
-  const time_t now = bh_demo || halo_clock_valid() ? time(nullptr) : 0;
+  const time_t now = bh_demo || halo_clock_real() ? time(nullptr) : 0;
   const time_t right = (time_t)(bh.last + 1) * BH_SLOT, left = right - BH_N * BH_SLOT;
   struct tm lt;
   localtime_r(&left, &lt);

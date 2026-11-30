@@ -11,12 +11,12 @@
 // On USB power, or while someone holds halo_stay_awake (Wi-Fi), the board only pretends: a really sleeping board
 // leaves the USB port silent and cannot be flashed. The same wake-ups are then watched once a frame, the CPU at 80 MHz.
 // Time during sleep is counted by the RTC slow clock. The default one, the slow RC oscillator (~140 kHz), ran 0.54 %
-// fast in light sleep (half a minute per hour asleep); the fast RC oscillator / 256 (~70 kHz) — 0.03 %. It is
-// switched over before the first sleep, kept running during sleep and measured against the crystal every 5 minutes.
+// fast in light sleep (half a minute per hour asleep); the fast RC oscillator / 256 (~70 kHz) — 0.03–0.06 %. It is
+// switched over before the first sleep and kept running during sleep; ESP-IDF measures it against the crystal on
+// every way into sleep (clock_prepare).
 #include "halo_internal.h"
 
 #include <driver/gpio.h>
-#include <esp_private/esp_clk.h>
 #include <esp_sleep.h>
 #include <soc/rtc.h>
 
@@ -112,7 +112,6 @@ static uint32_t sleep_ms;
 static int64_t asleep_at_us;
 static uint8_t woke;
 static bool clock_ready;
-static uint32_t cal_at_ms;
 
 void halo_sleep(uint32_t ms) {
   req_ms = ms, req = true;
@@ -144,19 +143,19 @@ static const char *wake_name(uint8_t w) {
   return w == HALO_WAKE_TOUCH ? "touch" : w == HALO_WAKE_BOOT ? "BOOT" : w == HALO_WAKE_MOTION ? "motion" : "timer";
 }
 
-// The slow clock keeps time while asleep: the fast RC oscillator / 256 instead of the slow RC one, re-measured
-// against the 40 MHz crystal every 5 minutes (1024 cycles — 15 ms)
+// The slow clock keeps time while asleep: the fast RC oscillator / 256 instead of the slow RC one. It is not measured
+// here: esp_light_sleep_start() measures it against the 40 MHz crystal itself on every way in, over 10 of its cycles
+// (0.15 ms), and counts the sleep by that. A measurement of our own used to sit here (1024 cycles — 15 ms — every 5
+// minutes): its result was replaced before any sleep used it (set to twice the right value before a sleep, the value
+// was right again after it, and so was the sleep's length). Compared on the board, the 10-cycle measurement came out
+// 0.06–0.09 % above the 1024-cycle one, four times out of four — about the drift measured in sleep. What that costs
+// over a day the sketch takes back from the real-time clock after every sleep
 static void clock_prepare() {
-  if (!clock_ready) {
-    rtc_clk_8m_enable(true, true);
-    rtc_clk_slow_src_set(SOC_RTC_SLOW_CLK_SRC_RC_FAST_D256);
-    esp_sleep_pd_config(ESP_PD_DOMAIN_RC_FAST, ESP_PD_OPTION_ON);
-    clock_ready = true, cal_at_ms = 0;
-  }
-  if (!cal_at_ms || millis() - cal_at_ms > 300000) {
-    esp_clk_slowclk_cal_set(rtc_clk_cal(RTC_CAL_RTC_MUX, 1024));
-    cal_at_ms = millis() | 1;
-  }
+  if (clock_ready) return;
+  rtc_clk_8m_enable(true, true);
+  rtc_clk_slow_src_set(SOC_RTC_SLOW_CLK_SRC_RC_FAST_D256);
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RC_FAST, ESP_PD_OPTION_ON);
+  clock_ready = true;
 }
 
 static bool finger_down() {

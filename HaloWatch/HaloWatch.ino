@@ -49,10 +49,14 @@ static inline float ry(float y) {  // a height from the round screen's layout �
 // The time: from the board's real-time clock (PCF85063: it keeps going while the board is off, as long as there is a
 // battery or USB). Not set yet (or it lost power) — a random date and time in 2026, kept until a reboot; the command
 // time YYYY-MM-DD HH:MM[:SS] (tools/halo_time.py sends the computer's) sets both. Wall time without a time zone: the
-// system clock runs in UTC. Until it is known (the first moments of setup) — not valid: "--:--"
-static volatile bool clock_ok;
+// system clock runs in UTC. Until it is known (the first moments of setup) — not valid: "--:--". "Real" — it is not
+// the random one: only then is anything recorded against it (the battery history); clock_rtc — the RTC holds it too
+static volatile bool clock_ok, clock_real, clock_rtc;
 static inline bool halo_clock_valid() {
   return clock_ok;
+}
+static inline bool halo_clock_real() {
+  return clock_real;
 }
 static void set_clock(time_t t) {
   const struct timeval tv = {t, 0};
@@ -62,19 +66,35 @@ static void set_clock(time_t t) {
 static void start_clock() {
   setenv("TZ", "UTC0", 1), tzset();
   time_t t;
-  if (halo_rtc_read(&t) && t > 1735689600) return set_clock(t), LOG("clock: from the RTC\n");  // after 2025
+  if (halo_rtc_read(&t) && t > 1735689600) {  // after 2025
+    clock_real = clock_rtc = true;
+    return set_clock(t), LOG("clock: from the RTC\n");
+  }
   set_clock((time_t)(1767225600 + esp_random() % (365 * 86400)));  // 2026-01-01 + up to a year
   LOG("clock: the RTC is not set — a random time (command time YYYY-MM-DD HH:MM sets it)\n");
 }
+// After every sleep (power.h): the system clock against the RTC. Asleep it is counted by an RC oscillator — 0.03–0.06 %
+// off, up to a minute a day — and was read from the RTC only at start. A step only from 2 s: the RTC gives whole
+// seconds, and its second does not turn when ours does
+static void clock_resync() {
+  time_t r;
+  if (!clock_rtc || !halo_rtc_read(&r)) return;
+  const long off = (long)(r - time(nullptr));
+  if (labs(off) < 2) return;
+  set_clock(r);
+  LOG("clock: %+ld s, from the RTC\n", off);
+}
 static void cmd_time(const char *a) {
   int Y, M, D, h, m, sec = 0;
-  if (sscanf(a, "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &sec) >= 5 && Y >= 2025 && M >= 1 && M <= 12 && D >= 1 &&
-      D <= 31 && h >= 0 && h < 24 && m >= 0 && m < 60) {
+  // The RTC's years are 2000..2099
+  if (sscanf(a, "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &sec) >= 5 && Y >= 2025 && Y <= 2099 && M >= 1 && M <= 12 &&
+      D >= 1 && D <= 31 && h >= 0 && h < 24 && m >= 0 && m < 60 && sec >= 0 && sec < 60) {
     struct tm t = {};
     t.tm_year = Y - 1900, t.tm_mon = M - 1, t.tm_mday = D, t.tm_hour = h, t.tm_min = m, t.tm_sec = sec;
     const time_t v = mktime(&t);  // TZ is UTC
     set_clock(v);
-    LOG("clock: set, RTC %s\n", halo_rtc_write(v) ? "written" : "NOT written");
+    clock_rtc = halo_rtc_write(v), clock_real = true;
+    LOG("clock: set, RTC %s\n", clock_rtc ? "written" : "NOT written");
   } else if (*a) {
     LOG("time YYYY-MM-DD HH:MM[:SS]\n");
   }

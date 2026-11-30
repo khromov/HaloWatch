@@ -93,7 +93,7 @@ bool halo_i2c_write(HaloI2c d, uint8_t reg, uint8_t val);
 bool halo_i2c_read(HaloI2c d, uint8_t reg, uint8_t *buf, int n);
 // The PCF85063 real-time clock (0x51): time keeps running with the board off, as long as there is a battery or USB.
 // Seconds of "wall" time (like UTC, no time zone). Read — false if there is no chip or the time is invalid (never set,
-// or power was lost); can be called before halo_begin too
+// power was lost, or the clock is stopped); can be called before halo_begin too. Write also starts a stopped clock
 bool halo_rtc_read(time_t *t);
 bool halo_rtc_write(time_t t);
 // Sound: the speaker (ES8311 codec + amplifier). fill(buf, n) is called by the audio task (core 0): put n mono 16-bit
@@ -123,7 +123,8 @@ bool halo_finger_blocked();
 // "pretends": the same wake-ups, the same halo_woke(), frames go on as usual. USB plugged in while it really sleeps
 // is noticed within about a second (with the motion sensor on: between its polls), and it "pretends" from then on.
 // The PWR button does not wake it: its signal does not reach the ESP32 (only the IO expander). Time during sleep is
-// counted by the fast RC oscillator ÷ 256: ~0.03 % (the default, the slow one, ran 0.5 % fast)
+// counted by the fast RC oscillator ÷ 256: 0.03–0.06 % off (the default, the slow one, ran 0.5 % fast) — a sketch
+// with a real-time clock sets the time right from it after sleep (HaloWatch: clock_resync)
 enum : uint8_t { HALO_WAKE_TOUCH = 1, HALO_WAKE_BOOT, HALO_WAKE_MOTION, HALO_WAKE_TIMER };
 void halo_sleep(uint32_t ms = 0);  // from update; already asleep ("pretending") — only a new timer
 uint8_t halo_woke();               // in update: the first frame after sleep — what woke it (HALO_WAKE_*), otherwise 0

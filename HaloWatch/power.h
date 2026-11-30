@@ -70,6 +70,7 @@ static void power_tick(float dt) {
   pw_motion = halo_motion_count();
   if (pl_playing != pw_held) pw_held = pl_playing, halo_stay_awake(pw_held);
   uint8_t w = halo_woke();
+  if (w) clock_resync();  // the time asleep was counted by an RC oscillator: set right from the RTC
   if (pw_cmd_wake) pw_cmd_wake = false, w = w ? w : (pw_mode == PW_AOD || pw_mode == PW_DARK) ? HALO_WAKE_TOUCH : 0;
   const bool boot = halo_boot_click();
   switch (pw_mode) {
