@@ -233,8 +233,29 @@ void hd_set_brightness(uint8_t level) {  // the bus is free (between frames)
   own_cmd(0x51, level, 1);
 }
 
-void hd_set_power(bool on) {  // 0x28 — the panel goes dark (the picture stays in its memory), 0x29 — visible again
-  own_cmd(on ? 0x29 : 0x28, 0, 0);
+void hd_panel_setup(bool on);
+
+// Off: Display Off (0x28) and Sleep In (0x10). Display Off alone only blanks the picture — the panel goes on scanning
+// at 60 Hz with its boosters and oscillator running (its TE keeps coming); Sleep In stops them (~0.1 mA, CO5300
+// datasheet). On: Sleep Out (0x11), 5 ms, then the registers again (Sleep Out reloads the extended ones) and Display
+// On; the boosters are up ~120 ms later. Between Sleep In and Sleep Out the panel wants 120 ms either way: a quick
+// off-on waits here (in the frame task, between frames). The picture in the panel's memory stays
+static bool asleep;
+static uint32_t slp_ms;  // when Sleep In or Sleep Out was sent
+
+void hd_set_power(bool on) {
+  if (on == !asleep) return own_cmd(on ? 0x29 : 0x28, 0, 0);
+  const uint32_t gone = millis() - slp_ms;
+  if (gone < 120) delay(120 - gone);
+  if (on) {
+    own_cmd(0x11, 0, 0);
+    delay(6);
+    hd_panel_setup(true);
+  } else {
+    own_cmd(0x28, 0, 0);
+    own_cmd(0x10, 0, 0);
+  }
+  asleep = !on, slp_ms = millis();
 }
 
 // ---------- Power lab (halo_powerlab.cpp): raw panel commands, all between frames (the bus is free) ----------

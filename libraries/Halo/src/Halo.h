@@ -52,8 +52,10 @@ typedef void (*HaloDraw)();            // both cores, for each band with changes
 bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &cfg = HaloConfig());
 void halo_loop();  // in loop(): commands from the port, the log, instruments
 void halo_brightness(uint8_t level);
-// Screen: turn the panel off (command 0x28) — the board keeps running, frames are drawn into the panel's memory,
-// touches are not taken; on — visible again (0x29). For a smooth brightness change — halo_brightness every frame
+// Screen: turn the panel off (commands 0x28 and Sleep In 0x10: the panel stops scanning, its boosters stop, the TE
+// signal goes quiet — frames run on a timeout, 20 a second) — the board keeps running, frames are drawn into the
+// panel's memory, touches are not taken; on — Sleep Out, the registers again and 0x29: the picture is visible ~120 ms
+// later. For a smooth brightness change — halo_brightness every frame
 void halo_display_on(bool on);
 bool halo_display_is_on();
 bool halo_boot_click();  // BOOT (GPIO0) pressed — in this frame, once per press (command boot — the same from the port)
