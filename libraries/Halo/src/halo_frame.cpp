@@ -1,35 +1,39 @@
-// Движок кадров Halo: по сигналу TE рисует и отправляет только пачки строк с изменениями.
+// The Halo frame engine: on the TE signal it draws and sends only the bands of rows that have changes.
 //
-//   задача кадров (ядро 1)                         помощник (ядро 0)
-//     ждёт TE
-//     изменения прошлого update → пачки с изменениями
-//     для каждой: буфер (ждёт на семафоре) ───→     правая часть (если пачка широкая): чёрный фон + draw
-//                 левая часть: чёрный фон + draw
-//                 ждёт помощника ←───              готово
-//                 в очередь DMA (не ждёт)
-//     ждёт, пока всё уйдёт
-//     update(dt) — следующий кадр; изменений нет — следующий кадр не рисуется вовсе
+//   frame task (core 1)                                helper (core 0)
+//     waits for TE
+//     changes from the last update → bands with changes
+//     for each: a buffer (waits on a semaphore) ───→   right part (if the band is wide): black background + draw
+//               left part: black background + draw
+//               waits for the helper ←───              done
+//               into the DMA queue (doesn't wait)
+//     waits until everything has gone out
+//     update(dt) — the next frame; no changes — the next frame is not drawn at all
 //
-// В пачке перерисовывается и уходит не весь круг, а только столбцы с изменениями (объединение по пачке).
+// In a band, not the whole screen width is redrawn and sent, only the columns with changes (the union over the band).
 //
-// Без разрыва (дисплей сам 60 раз в секунду проходит свою память сверху вниз, ~34 мкс на строку, проход начинается
-// с концом паузы TE). Строки одного кадра должны попасть в один и тот же проход, есть два способа:
-//   * впереди прохода — лёгкий кадр: пишем сразу после TE, каждая пачка успевает раньше, чем до неё дойдёт проход
-//     (у верхней строки — 0,6 мс, у нижней — 16 мс). Задержка от расчёта до экрана — меньше;
-//   * вслед за проходом — тяжёлый кадр: пачку отправляем, только когда текущий проход её миновал, а следующий
-//     покажет кадр целиком. У каждой пачки — почти весь период 16,6 мс, но кадр на экране на проход позже.
-// Какой выбрать — по оценке: рисование пачек (по прошлым кадрам) и очередь на шине против срока каждой «впереди».
+// No tearing (the display itself scans its memory top to bottom 60 times a second, ~34 us per row; a scan starts as
+// the TE pause ends). The rows of one frame must land in the same scan, and there are two modes:
+//   * ahead of the scan — a light frame: we write right after TE, and every band gets there before the scan reaches
+//     it (the top row has 0.6 ms, the bottom one 16 ms). The latency from computing to the screen is lower;
+//   * behind the scan — a heavy frame: a band is sent only once the current scan has passed it, and the next scan
+//     shows the whole frame. Each band has almost the whole 16.6 ms period, but the frame is on screen a scan later.
+// Which one to pick goes by an estimate: drawing the bands (from past frames) and the bus queue against each band's
+// "ahead" deadline.
 //
-// Ровный шаг движения (как Choreographer в Android: время кадра — от сигнала дисплея, а не от того, когда считали):
-//   * время анимации — момент, когда кадр покажет экран: перед update решаем, с какого TE кадр начнётся и пойдёт ли
-//     вслед за проходом, и берём начало этого прохода. Раньше брали время самого update — оно гуляет с ценой кадра
-//     (лёгкий кадр кончился через 2 мс после TE, тяжёлый — через 10), и шаг движения на экране гулял так же;
-//   * способ не меняется посреди движения: переход «впереди → вслед» показывает прошлый кадр дважды, обратный
-//     (два кадра в один проход) — один не показывает вовсе. Раз пошли вслед — так и идём, пока движение не встанет
-//     (кадр без изменений) или кадры долго лёгкие с запасом; тогда обратно «впереди», а чтобы два кадра не попали в
-//     один проход, новый ждёт следующего TE (проход тот же, что был бы вслед, — ничего не теряется).
-// Замер HaloWatch (лента, бросок): было 10 смен способа на 80 кадров — 6 кадров дважды, 6 ни разу, шаг движения
-// гулял до 14 мс (tools/trace.py: «кадры на экране»).
+// Even motion steps (like Choreographer in Android: frame time comes from the display's signal, not from when it was
+// computed):
+//   * animation time is the moment the screen shows the frame: before update we decide which TE the frame starts at
+//     and whether it goes behind the scan, and take the start of that scan. We used to take the time of update
+//     itself — it wanders with the frame's cost (a light frame was done 2 ms after TE, a heavy one 10 ms after), and
+//     the motion step on screen wandered the same way;
+//   * the mode does not change in the middle of a motion: switching "ahead → behind" shows the previous frame twice,
+//     the reverse (two frames in one scan) never shows one. Once we have gone behind, we stay behind until the motion
+//     stops (a frame with no changes) or frames have long been light with room to spare; then back to "ahead", and so
+//     that two frames don't land in one scan, the new one waits for the next TE (it is the same scan it would have
+//     had going behind — nothing is lost).
+// HaloWatch measurement (the card list, a fling): there were 10 mode switches in 80 frames — 6 frames shown
+// twice, 6 never, the motion step wandered by up to 14 ms (tools/trace.py: "frames on screen").
 #include "halo_internal.h"
 
 #pragma GCC optimize("O3", "fast-math")
@@ -41,11 +45,12 @@ static HaloConfig cfg;
 static HaloUpdate m_update;
 static HaloDraw m_draw;
 
-// ---------- Что изменилось: по пачке — отрезок столбцов ----------
-static int16_t dmg_x0[HALO_BANDS], dmg_x1[HALO_BANDS];  // x1 < x0 — пачка чистая
+// ---------- What has changed: per band, a span of columns ----------
+static int16_t dmg_x0[HALO_BANDS], dmg_x1[HALO_BANDS];  // x1 < x0 — the band is clean
 static portMUX_TYPE dmg_mux = portMUX_INITIALIZER_UNLOCKED;
-// Видимая часть экрана в пачке (чётный — нечётный столбец): у прямоугольной панели — вся строка (в скруглённых углах
-// пикселей не видно, но их так мало, что рисовать их дешевле, чем считать)
+// The visible part of the screen in a band (even to odd column): on the rectangular panel it is the whole row (the
+// pixels in the rounded corners are not visible, but there are so few of them that drawing them is cheaper than
+// working them out)
 static int16_t chord_x0[HALO_BANDS], chord_x1[HALO_BANDS];
 
 static void chords() {
@@ -74,7 +79,7 @@ void halo_damage_all() {
   halo_damage(0, 0, HALO_W - 1, HALO_H - 1);
 }
 
-// ---------- Время анимаций ----------
+// ---------- Animation time ----------
 static uint64_t m_clock;
 static volatile bool vt_paused, vt_fixed;
 static volatile int vt_steps;
@@ -87,10 +92,10 @@ uint32_t halo_ms() {
   return (uint32_t)(m_clock / 1000);
 }
 
-// ---------- Запись кадров (rec): как в AmoledMotion, но кадр — изменения поверх прошлого ----------
-// Записи (чётной длины): 'F' 0 номер(2) TE(4) начало_мкс(4) часы_мкс(4) 0(4); 'S' 0 номер(2) y(2) x0(2)
-// пикселей(2) слов(2) слова…; 'E' 0 номер(2) кадр_мкс(4) пропущено_TE(2) 0(2). Сжатие: слово с битом 0x8000 —
-// столько чёрных пикселей, иначе — столько пикселей следом. На Mac кадр собирается поверх прошлого
+// ---------- Frame recording (rec): as in AmoledMotion, but a frame is the changes over the previous one ----------
+// Records (of even length): 'F' 0 number(2) TE(4) start_us(4) clock_us(4) 0(4); 'S' 0 number(2) y(2) x0(2)
+// pixels(2) words(2) words…; 'E' 0 number(2) frame_us(4) missed_TE(2) 0(2). Compression: a word with bit 0x8000 —
+// that many black pixels, otherwise — that many pixels follow. On the Mac a frame is assembled over the previous one
 static uint8_t *rec_pool[2];
 static uint32_t rec_cap, rec_len[2];
 static volatile int rec_left;
@@ -107,7 +112,7 @@ static void rec_put(int pool, char kind, const uint32_t *v, int n32, uint16_t ex
   rec_len[pool] += 8 + n32 * 4;
 }
 
-static void __attribute__((noinline, noclone)) rec_band(int pool) {  // во флеше: нужна только при записи
+static void __attribute__((noinline, noclone)) rec_band(int pool) {  // in flash: needed only while recording
   const int step = rec_half ? 2 : 1;
   const int n = (hb.x1 - hb.x0) / step + 1;
   if (n <= 0) return;
@@ -148,7 +153,7 @@ static void cmd_rec(const char *a) {
     for (int p = 0; p < 2; p++)
       for (uint32_t i = 0; i < rec_len[p]; i++) sum += rec_pool[p][i];
     halo_serial_binary(true);
-    // 6-е поле 1: кадры — изменения поверх прошлого (record.py собирает их по очереди)
+    // 6th field 1: frames are changes over the previous one (record.py assembles them one after another)
     Serial.printf("REC %lu %lu %d %u %d 1\n", (unsigned long)rec_len[0], (unsigned long)rec_len[1], rec_half ? 2 : 1,
                   (unsigned)rec_no, HALO_W);
     for (int p = 0; p < 2; p++)
@@ -193,17 +198,17 @@ static void cmd_rec(const char *a) {
   rec_half = strcmp(mode, "full") != 0;
   rec_first = true;
   rec_left = n;
-  halo_damage_all();  // первый кадр записи — целиком, дальше — изменения
+  halo_damage_all();  // the first frame of a recording is whole, after that — changes
   LOG("rec: %d frames, %s, %lu KB\n", n, rec_half ? "half" : "full", (unsigned long)(rec_cap * 2 / 1024));
 }
 
-// ---------- Помощник на ядре 0 ----------
+// ---------- Helper on core 0 ----------
 static SemaphoreHandle_t half_go, half_done;
 static volatile int job_y, job_rows, job_x0, job_x1, job_bx, job_w;
 static uint16_t *volatile job_buf;
 static volatile uint32_t job_us;
 
-static void clear_part() {  // чёрный фон своей части пачки
+static void clear_part() {  // black background for this core's part of the band
   const uint32_t c0 = hp_on ? esp_cpu_get_cycle_count() : 0;
   for (int r = 0; r < hb.rows; r++) memset(hb.buf + r * hb.w + (hb.x0 - hb.bx), 0, (hb.x1 - hb.x0 + 1) * 2);
   if (hp_on) hp_cyc[xPortGetCoreID()][HP_CLEAR] += esp_cpu_get_cycle_count() - c0;
@@ -223,12 +228,12 @@ static void helper_task(void *) {
   }
 }
 
-// ---------- Скриншот и замер: весь кадр одним ядром в память ----------
+// ---------- Screenshot and benchmark: the whole frame by one core into memory ----------
 static uint16_t *volatile shot_buf;
 static volatile bool shot_req, shot_ready, bench_ring_req;
 
-static void render_full(uint16_t *dst, bool swap) {  // dst — HALO_W × HALO_H в PSRAM
-  // Пачка — во внутренней памяти, как у настоящего кадра: иначе замер bench врёт (запись в PSRAM медленная)
+static void render_full(uint16_t *dst, bool swap) {  // dst — HALO_W × HALO_H in PSRAM
+  // The band is in internal memory, as for a real frame: otherwise the bench measurement lies (PSRAM writes are slow)
   static uint16_t *tmp = (uint16_t *)heap_caps_malloc(HALO_ROWS * HALO_W * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!tmp) return;
   const HaloBand saved = hb;
@@ -242,7 +247,7 @@ static void render_full(uint16_t *dst, bool swap) {  // dst — HALO_W × HALO_H
   hb = saved;
 }
 
-// ---------- Задача кадров ----------
+// ---------- Frame task ----------
 struct Stats {
   uint32_t ticks, drawn, bands, px, sum_us, max_us, missed, update_us, update_max, chased, late;
 };
@@ -252,21 +257,22 @@ static volatile bool report_ready;
 static volatile int bright_req = -1, power_req = -1;
 static volatile bool disp_on = true, boot_cmd;
 static int16_t split[HALO_BANDS];
-// Когда граница пачки делилась в последний раз (номер кадра): старая граница — от другой картинки (экран стоял, потом
-// сменился целиком: первый кадр перехода Settings — правое ядро 18 мс, левое 6), начинать с середины
+// When the band was last split (frame number): an old split point belongs to another picture (the screen stood still,
+// then changed completely: the first frame of the Settings transition — right core 18 ms, left 6), so start from the
+// middle
 static uint32_t split_seq[HALO_BANDS], frame_seq;
-// Сколько рисовалась каждая пачка в прошлых кадрах, мкс: середина с кольцами и цифрами в разы дороже краёв — по
-// среднему выбор ошибался. Только рисование: ожидание буфера (очередь на шине) оценка считает сама — вслед за
-// проходом его нет, и по такой цене кадр «впереди» казался легче, чем есть
+// How long each band took to draw in past frames, us: the middle with the rings and digits costs several times more
+// than the edges — going by the average, the choice was wrong. Drawing only: the estimate works out the buffer wait
+// (the bus queue) itself — behind the scan there is none, and at that cost an "ahead" frame looked lighter than it is
 static float band_cost[HALO_BANDS];
-static float us_per_px;  // передача пикселя по шине: QSPI — 4 бита за такт, 2 байта на пиксель
+static float us_per_px;  // sending a pixel over the bus: QSPI — 4 bits per clock, 2 bytes per pixel
 
-// Успеет ли кадр впереди прохода: каждая пачка должна уйти на шину раньше, чем до неё дойдёт проход. Пачка ждёт
-// свободный буфер (рисование обгоняет шину не больше чем на столько пачек, сколько буферов), рисуется (цена по
-// прошлым кадрам × k) и встаёт в очередь на шину. start — сколько мкс прошло от TE до начала кадра
+// Will the frame make it ahead of the scan: every band must go out on the bus before the scan reaches it. A band waits
+// for a free buffer (drawing runs ahead of the bus by at most as many bands as there are buffers), is drawn (cost from
+// past frames × k) and queues for the bus. start — how many us have passed from TE to the start of the frame
 static bool fits_ahead(const int16_t *fx0, const int16_t *fx1, float start, float blank, float row_us, float k) {
   const int nb = hd_buffers();
-  float draw = start + 100, bus = draw, ends[4] = {};  // ends — когда освободится буфер каждой из последних пачек
+  float draw = start + 100, bus = draw, ends[4] = {};  // ends — when the buffer of each of the last bands frees up
   int n = 0;
   for (int b = 0; b < HALO_BANDS; b++) {
     if (fx0[b] > fx1[b]) continue;
@@ -282,7 +288,7 @@ static bool fits_ahead(const int16_t *fx0, const int16_t *fx1, float start, floa
   return true;
 }
 
-// Ждать до момента t (мкс): долго — спим, остаток — крутимся
+// Wait until moment t (us): a long wait — sleep, the remainder — spin
 static void wait_until(uint32_t t) {
   int32_t left = (int32_t)(t - trace_now());
   if (left > 2500) vTaskDelay(pdMS_TO_TICKS(left / 1000 - 1));
@@ -302,17 +308,17 @@ static void frame_task(void *) {
   uint32_t report_at = millis() + cfg.report_ms;
   bool frame_new = true;
   uint32_t frame_clock = 0;
-  // План следующего кадра (решается перед update): с какого TE начать, идти ли вслед за проходом, какой проход его
-  // покажет и когда. Проход s — тот, что начинается после TE номер s
+  // The plan for the next frame (decided before update): which TE to start at, whether to go behind the scan, which
+  // scan will show it and when. Scan s is the one that starts after TE number s
   uint32_t plan_te = hd_te_count() + 1, plan_show = plan_te, show_t = trace_now(), last_show = 0;
   bool plan_chase = false, sticky = false;
-  int roomy = 0;  // сколько кадров подряд, идущих вслед, легко успели бы впереди
-  float lead_avg = 16000;  // от расчёта кадра до его показа, мкс, в среднем
+  int roomy = 0;  // how many frames in a row, going behind, would easily have made it ahead
+  float lead_avg = 16000;  // from computing a frame to showing it, us, on average
   for (;;) {
-    // Ждём свой TE; если он уже пришёл, пока рисовался прошлый кадр (тяжёлый, вслед за проходом), — начинаем сразу
+    // Wait for our TE; if it already came while the previous frame was drawing (heavy, behind the scan) — start at once
     hd_wait_te(plan_te, 50);
     const uint32_t te = hd_te_count();
-    if (!stats.ticks && !report.ticks) hc_stage(6);  // первый кадр
+    if (!stats.ticks && !report.ticks) hc_stage(6);  // first frame
     stats.ticks++;
     if (bright_req >= 0) hd_set_brightness(bright_req), bright_req = -1;
     if (power_req >= 0) hd_set_power(power_req), power_req = -1;
@@ -326,12 +332,12 @@ static void frame_task(void *) {
 
     const uint32_t t0 = trace_now();
     int bands = 0, px = 0;
-    // Впереди прохода или вслед за ним: как решено в плане, но если кадр впереди не успеет — вслед (иначе разрыв)
+    // Ahead of the scan or behind it: as the plan decided, but if the frame won't make it ahead — behind (else tearing)
     const uint32_t te_t = hd_te_rise(), blank = hd_te_blank(), period = hd_te_period() ? hd_te_period() : 16650;
     const float row_us = (float)(period - blank) / HALO_H;
-    const uint32_t scan = te_t + blank;  // начало прохода после этого TE
+    const uint32_t scan = te_t + blank;  // start of the scan after this TE
     const bool chase = plan_chase || !fits_ahead(fx0, fx1, t0 - te_t, blank, row_us, 1.15f);
-    const bool light = chase && fits_ahead(fx0, fx1, 0, blank, row_us, 1.5f);  // успел бы впереди с запасом
+    const bool light = chase && fits_ahead(fx0, fx1, 0, blank, row_us, 1.5f);  // would make it ahead with room to spare
     rec_cur = rec_left > 0 && (frame_new || rec_first) && !rec_over && rec_len[1] + 64 < rec_cap;
     frame_seq++;
     for (int b = 0; b < HALO_BANDS; b++) {
@@ -346,8 +352,8 @@ static void frame_task(void *) {
       const int y = b * HALO_ROWS, rows = min(HALO_ROWS, HALO_H - y), w = x1 - x0 + 1;
       uint16_t *buf = hd_buffer();
       const uint32_t c0 = trace_now();
-      if (cfg.two_cores && w >= 160) {  // широкая пачка — пополам; граница — туда, где работы меньше
-        const bool fresh = frame_seq - split_seq[b] <= 3;  // делилась в одном из 3 прошлых кадров
+      if (cfg.two_cores && w >= 160) {  // a wide band is halved; the split goes where there is less work
+        const bool fresh = frame_seq - split_seq[b] <= 3;  // was split in one of the last 3 frames
         int sx = fresh && split[b] > x0 + 32 && split[b] < x1 - 32 ? split[b] : ((x0 + x1) / 2) & ~1;
         job_buf = buf, job_y = y, job_rows = rows, job_x0 = sx, job_x1 = x1, job_bx = x0, job_w = w;
         xSemaphoreGive(half_go);
@@ -371,7 +377,7 @@ static void frame_task(void *) {
         trace_span(TR_BAND, c0, b);
       }
       band_cost[b] = band_cost[b] * 0.5f + 0.5f * (float)(trace_now() - c0);
-      if (chase) wait_until(scan + (uint32_t)((y + rows) * row_us) + 40);  // текущий проход миновал пачку
+      if (chase) wait_until(scan + (uint32_t)((y + rows) * row_us) + 40);  // the current scan has passed the band
       hd_send(x0, y, w, rows);
       bands++, px += w * rows;
     }
@@ -381,20 +387,20 @@ static void frame_task(void *) {
       hd_wait_idle();
       trace_span(TR_FINISH, f0);
       frame_us = trace_now() - t0;
-      missed = (int32_t)(te - plan_te) > 0 ? te - plan_te : 0;  // кадр начался позже своего TE
+      missed = (int32_t)(te - plan_te) > 0 ? te - plan_te : 0;  // the frame started later than its TE
       trace_span(TR_FRAME, t0, min(missed, (uint32_t)255) | (chase ? 256 : 0), t0 + frame_us);
       stats.drawn++, stats.bands += bands, stats.px += px, stats.sum_us += frame_us, stats.missed += missed;
       stats.chased += chase;
       stats.max_us = max(stats.max_us, frame_us);
-      // Показан не тем проходом, по которому считалось его время: впереди не успел (прошлый кадр — дважды) или начат
-      // поздно
+      // Shown by a different scan than the one its time was computed for: it didn't make it ahead (the previous frame
+      // shown twice) or started late
       last_show = te + chase;
       stats.late += last_show != plan_show;
-      // Вслед за проходом — до конца движения; обратно впереди — только после полсекунды лёгких кадров подряд
+      // Behind the scan — until the motion ends; back ahead — only after half a second of light frames in a row
       roomy = light ? roomy + 1 : 0;
       sticky = chase && roomy < 30;
     } else {
-      sticky = false, roomy = 0;  // ничего не движется — сменить способ можно незаметно
+      sticky = false, roomy = 0;  // nothing is moving — the mode can be switched unnoticed
     }
     if (rec_cur && bands) {
       if (!rec_over) {
@@ -408,10 +414,10 @@ static void frame_task(void *) {
       }
     }
     rec_cur = false;
-    hp_frame_end();  // скетч попросил уснуть (halo_sleep) — здесь: кадр уже на экране, шина свободна
+    hp_frame_end();  // the sketch asked to sleep (halo_sleep) — here: the frame is already on screen, the bus is free
 
-    // План следующего кадра: начать с ближайшего TE (уже пришёл — сразу), способ — как сейчас. Два кадра в один проход
-    // не ставим: после «вслед» кадр «впереди» ждёт ещё один TE
+    // The plan for the next frame: start at the nearest TE (already came — at once), the mode — as now. Two frames are
+    // never put into one scan: after "behind", an "ahead" frame waits for one more TE
     const uint32_t p0 = trace_now();
     uint32_t te_now, te_now_t;
     hd_te_snapshot(&te_now, &te_now_t);
@@ -419,15 +425,17 @@ static void frame_task(void *) {
     plan_te = te_now != te ? te_now : te_now + 1;
     if ((int32_t)(plan_te + plan_chase - last_show) <= 0) plan_te = last_show + 1 - plan_chase;
     plan_show = plan_te + plan_chase;
-    // Время анимации — начало прохода, который покажет кадр. Нет сигнала TE (панель молчит) — часы платы, как раньше
+    // Animation time is the start of the scan that will show the frame. No TE signal (the panel is silent) — the
+    // board's clock, as before
     const uint32_t te_per = hd_te_period(), show_prev = show_t;
     show_t = te_per ? te_now_t + (plan_show - te_now) * te_per + hd_te_blank() : p0;
     trace_mark(TR_CLOCK, (uint16_t)constrain((int32_t)(show_t - p0), 0, 65535), plan_chase);
-    // Палец — за (среднее «расчёт → показ» + 8 мс) до показа: шаг ровно как у кадров, и почти всегда между двумя
-    // отчётами тача (они раз в ~10 мс, не в такт экрану). Среднее, а не текущее: иначе шаг гулял бы с ценой кадра
+    // The finger is taken (the average "compute → show" + 8 ms) before the frame is shown: the step is as even as the
+    // frames', and almost always falls between two touch reports (they come every ~10 ms, not in step with the
+    // screen). The average, not the current value: otherwise the step would wander with the frame's cost
     lead_avg += (constrain((int32_t)(show_t - p0), 0, 50000) - lead_avg) * 0.05f;
     hf_finger_t = show_t - (uint32_t)(lead_avg + 8000);
-    // Виртуальное время — в паузе только по шагам (ровно 1/60 с)
+    // Virtual time — while paused, only by steps (exactly 1/60 s)
     float dt = constrain((int32_t)(show_t - show_prev) / 1e6f, 0.001f, 0.1f);
     frame_new = !vt_paused || vt_steps > 0;
     if (vt_paused && frame_new) vt_steps--, trace_mark(TR_STEP, vt_steps);
@@ -435,7 +443,7 @@ static void frame_task(void *) {
     if (frame_new) {
       m_clock += (uint32_t)(dt * 1e6f + 0.5f);
       frame_clock = (uint32_t)m_clock;
-      halo_subpixel = false;  // каждый кадр заново: кому нужно — ставит в update
+      halo_subpixel = false;  // reset every frame: whoever needs it sets it in update
       m_update(vt_paused || vt_fixed ? dt : dt * slowmo);
       const uint32_t u = trace_now() - p0;
       trace_span(TR_PREPARE, p0, 0, p0 + u);
@@ -447,7 +455,7 @@ static void frame_task(void *) {
     }
     if (bench_ring_req) bench_ring(), bench_ring_req = false;
     if (cfg.report_ms && (int32_t)(millis() - report_at) >= 0) {
-      // После сна часы прыгают вперёд: пропущенные строки не догонять (было бы по строке в кадр)
+      // After sleep the clock jumps ahead: don't catch up on the missed lines (that would be a line per frame)
       report_at = (int32_t)(millis() - report_at) >= cfg.report_ms ? millis() + cfg.report_ms : report_at + cfg.report_ms;
       if (!report_ready) {
         report = stats, report_ready = true;
@@ -460,7 +468,7 @@ static void frame_task(void *) {
   }
 }
 
-// ---------- Команды ----------
+// ---------- Commands ----------
 static void cmd_shot(const char *) {
   if (!shot_buf) shot_buf = (uint16_t *)heap_caps_malloc(HALO_W * HALO_H * 2, MALLOC_CAP_SPIRAM);
   if (!shot_buf) return;
@@ -470,7 +478,7 @@ static void cmd_shot(const char *) {
   if (shot_ready) hc_send_image(shot_buf, HALO_W, HALO_H);
 }
 
-// bench ring — одно кольцо (r 100, толщина 20) во внутреннюю пачку в разных вариантах: тактов на пиксель кольца
+// bench ring — one ring (r 100, thickness 20) into an internal band in several variants: cycles per ring pixel
 static void bench_ring() {
   static uint16_t *tmp = (uint16_t *)heap_caps_malloc(HALO_ROWS * HALO_W * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   const HaloBand saved = hb;
@@ -510,13 +518,13 @@ static void bench_ring() {
 }
 
 static volatile bool bench_req;
-static void cmd_bench(const char *a) {  // весь кадр одним ядром, без вывода — сколько стоит рисование
-  if (!strcmp(a, "ring")) {  // в задаче кадров, между кадрами: её никто не перебивает
+static void cmd_bench(const char *a) {  // the whole frame on one core, no output — what drawing costs
+  if (!strcmp(a, "ring")) {  // in the frame task, between frames: nothing interrupts it there
     bench_ring_req = true;
     return;
   }
   static uint16_t *dummy;
-  vt_paused = true;  // состояние не меняется, пока меряем
+  vt_paused = true;  // the state doesn't change while we measure
   delay(40);
   const uint32_t t0 = trace_now();
   for (int k = 0; k < 5; k++) render_full(dummy, false);
@@ -536,9 +544,9 @@ bool halo_display_is_on() {
   return disp_on;
 }
 
-// Кнопка BOOT — GPIO0 (нажата — 0): нажатие засчитывается, когда она нажата два кадра подряд после двух отпущенных
-// (дребезг контактов — короче кадра). Команда boot — то же нажатие из порта
-static bool boot_swallow;  // BOOT разбудила плату (halo_power.cpp): это нажатие уже «засчитано»
+// The BOOT button — GPIO0 (pressed — 0): a press counts when it is down for two frames in a row after two frames up
+// (contact bounce is shorter than a frame). The boot command is the same press from the port
+static bool boot_swallow;  // BOOT woke the board (halo_power.cpp): this press has already "counted"
 
 void hf_swallow_boot() {
   boot_swallow = true;
@@ -561,13 +569,13 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &c) {
   m_draw = draw;
   hc_begin(cfg.name);
   if (hc_safe_mode()) return false;
-  ht_bus_begin();  // расширитель выводов: питание и сброс панели — до дисплея; ревизия платы
-  // SH8601 (V1) — на частоте примеров Waveshare: 80 МГц проверены только на CO5300 (V2)
+  ht_bus_begin();  // the IO expander: panel power and reset — before the display; the board revision
+  // SH8601 (V1) — at the clock of Waveshare's examples: 80 MHz has only been tested on the CO5300 (V2)
   if (ht_rev() == HALO_REV_V1) cfg.bus_hz = min(cfg.bus_hz, (uint32_t)40000000);
   if (!hd_begin(cfg.bus_hz, cfg.buffers, cfg.brightness, ht_rev() == HALO_REV_V1 ? 0 : 16)) return hc_boot_done(), false;
   hc_stage(4);
   if (cfg.touch) ht_begin();
-  pinMode(0, INPUT_PULLUP);  // кнопка BOOT
+  pinMode(0, INPUT_PULLUP);  // BOOT button
   hc_stage(5);
   hc_boot_done();
   hu_begin();
@@ -580,7 +588,7 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &c) {
   halo_trace_name(TR_FINISH, "last band out", 'X');
   halo_trace_name(TR_REC, "rec", 'X');
   halo_trace_name(TR_STEP, "step", 'i');
-  halo_trace_name(TR_CLOCK, "clock", 'i');  // перед update: через сколько мкс экран покажет кадр; 1 — вслед за проходом
+  halo_trace_name(TR_CLOCK, "clock", 'i');  // before update: us until the screen shows the frame; 1 — behind the scan
   halo_command("shot", cmd_shot);
   halo_command("bench", cmd_bench);
   halo_command("rec", cmd_rec);
@@ -614,7 +622,7 @@ void halo_loop() {
           (unsigned long)s.late);
     else
       LOG("%s: idle (%.0f ticks/s), update %.2f ms\n", cfg.name, s.ticks / sec, s.update_us / 1000.0f / max((uint32_t)1, s.ticks));
-    if (hp_on && s.drawn) {  // мс на нарисованный кадр: ядро 1 / ядро 0
+    if (hp_on && s.drawn) {  // ms per drawn frame: core 1 / core 0
       static const char *const N[HP_PARTS] = {"text", "mask", "image", "rrect", "circle", "ring", "arc", "edge", "clear", "-"};
       char line[280];
       int n = snprintf(line, sizeof(line), "%s prof ms/frame (core1/core0):", cfg.name);

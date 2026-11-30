@@ -1,24 +1,26 @@
-// Свой драйвер тача AMOLED-1.8 для Halo — CST820 (I2C 0x15, плата V2) или FT3168 (0x38, V1), — и всё остальное на
-// той же шине I2C (SDA 15, SCL 14, 400 кГц): расширитель выводов, чип питания, батарея.
+// Halo's own touch driver for the AMOLED-1.8 — CST820 (I2C 0x15, board V2) or FT3168 (0x38, V1) — and everything else
+// on the same I2C bus (SDA 15, SCL 14, 400 kHz): the IO expander, the power chip, the battery.
 //
-// Плата (ht_bus_begin, первым делом — до дисплея): расширитель TCA9554 (0x20) держит сброс панели (EXIO0), её питание
-// (EXIO1) и сброс тача (EXIO2). Как в board_variant.c у Waveshare: EXIO0–2 и EXIO7 (CS карты, высокий) — выходы, сбросы
-// низким 20 мс, потом всё высоким и 150 мс на запуск. Потом — кто ответил: тач на 0x15 — V2, на 0x38 — V1.
+// Board (ht_bus_begin, the very first thing — before the display): the TCA9554 expander (0x20) holds the panel reset
+// (EXIO0), its power (EXIO1) and the touch reset (EXIO2). As in Waveshare's board_variant.c: EXIO0–2 and EXIO7 (card
+// CS, high) are outputs, resets low for 20 ms, then everything high and 150 ms to start up. Then — who answered: touch
+// at 0x15 is V2, at 0x38 — V1.
 //
-// Тач: пока палец на экране, чип опускает линию INT (GPIO21) на каждый отчёт (CST820 — режим «периодически» 0x40 в
-// регистре 0xFA, FT3168 — режим «по отчёту» 1 в 0xA4). Прерывание запоминает время и будит задачу чтения (ядро 0).
-// Отчёт у обоих — с регистра 0x02, 5 байт: число пальцев, X (старшие 4 бита в младших битах первого байта), Y так же.
-// Оси — как у экрана, без поворота и зеркал. Пальцев 0 (или у FT3168 событие «поднят») — отпускаем сразу, 60 мс без
-// отчётов — тоже.
+// Touch: while a finger is on the screen, the chip pulls the INT line (GPIO21) low for every report (CST820 —
+// "periodic" mode 0x40 in register 0xFA, FT3168 — "per report" mode 1 in 0xA4). The interrupt stores the time and
+// wakes the reading task (core 0). Both report from register 0x02, 5 bytes: finger count, X (top 4 bits in the low bits
+// of the first byte), Y the same. Axes as on the screen, no rotation or mirroring. 0 fingers (or, on the FT3168, a
+// "lifted" event) — release at once; 60 ms without reports — likewise.
 //
-// На той же шине — чип питания AXP2101 (0x34): кнопку PWR читает он, а не ESP32. Эта же задача раз в 100 мс читает
-// его флаги прерываний (регистр 0x49: бит 3 — короткое нажатие, после отпускания; бит 2 — долгое, ~1,5 с, пока
-// держат) и сбрасывает их, записав те же биты, и входы расширителя (там INT1 датчика движения: halo_power.cpp).
-// Шина у драйвера i2c_master одна на все чипы и сама их чередует.
-// Раз в 2 с — батарея: есть ли (0x00, бит 3), USB (0x00 бит 5 и 0x01 бит 3 = 0), заряжается (0x01, биты 6..5 = 1),
-// процент (0xA4 — «топливомер» чипа, включён битом 3 в 0x18), напряжение (0x34/0x35, мВ — АЦП включён битом 0 в 0x30).
-// Вывод TS чипа питания на этой плате не подключён к датчику температуры: его измерение выключено (как в примере
-// Waveshare 90_axp2101_pmu), иначе заряд может не начаться.
+// On the same bus is the AXP2101 power chip (0x34): it reads the PWR button, not the ESP32. Every 100 ms the same task
+// reads its interrupt flags (register 0x49: bit 3 — short press, after release; bit 2 — long, ~1.5 s, while held) and
+// clears them by writing the same bits back, and the expander's inputs (the motion sensor's INT1 is there:
+// halo_power.cpp). The i2c_master driver has one bus for all the chips and interleaves them itself.
+// Every 2 s — the battery: present (0x00, bit 3), USB (0x00 bit 5 and 0x01 bit 3 = 0), charging (0x01, bits 6..5 = 1),
+// percent (0xA4 — the chip's "fuel gauge", enabled by bit 3 in 0x18), voltage (0x34/0x35, mV — the ADC is enabled by
+// bit 0 in 0x30).
+// The power chip's TS pin is not connected to a temperature sensor on this board: its measurement is turned off (as in
+// Waveshare's 90_axp2101_pmu example), otherwise charging may not start.
 #include "halo_internal.h"
 
 #include <driver/gpio.h>
@@ -27,7 +29,7 @@
 static i2c_master_bus_handle_t bus;
 static i2c_master_dev_handle_t dev, pmu, exio;
 static uint8_t rev, tp_addr;
-static SemaphoreHandle_t bus_mx;  // задача тача держит шину на время своих обменов, сон — на время сна
+static SemaphoreHandle_t bus_mx;  // the touch task holds the bus for its transfers, sleep — for as long as it sleeps
 
 void ht_bus_lock() {
   if (bus_mx) xSemaphoreTake(bus_mx, portMAX_DELAY);
@@ -35,7 +37,7 @@ void ht_bus_lock() {
 void ht_bus_unlock() {
   if (bus_mx) xSemaphoreGive(bus_mx);
 }
-static volatile uint8_t pwr_ev;  // HALO_PWR_* с прошлого halo_pwr_event()
+static volatile uint8_t pwr_ev;  // HALO_PWR_* since the last halo_pwr_event()
 static uint32_t pmu_at, batt_at;
 static HaloBattery batt;
 static portMUX_TYPE batt_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -94,7 +96,7 @@ static void IRAM_ATTR tp_isr(void *) {
   if (woken) portYIELD_FROM_ISR();
 }
 
-// Для журнала: где коснулся и отпустил, сколько отчётов
+// For the log: where it touched down and lifted, how many reports
 static int16_t down_x, down_y, last_x, last_y;
 static uint16_t reports;
 
@@ -107,7 +109,7 @@ static void release(const char *why) {
   reports = 0;
 }
 
-// Кнопка PWR: флаги чипа питания — раз в 100 мс (из задачи тача: она просыпается не реже чем через 60 мс)
+// PWR button: the power chip's flags — every 100 ms (from the touch task: it wakes up at least every 60 ms)
 static void pmu_poll() {
   if (!pmu || millis() - pmu_at < 100) return;
   pmu_at = millis();
@@ -124,7 +126,7 @@ uint8_t halo_pwr_event() {
   return __atomic_exchange_n(&pwr_ev, 0, __ATOMIC_RELAXED);
 }
 
-// Расширитель: входы (регистр 0)
+// Expander: inputs (register 0)
 int ht_exio() {
   if (!exio) return -1;
   uint8_t r = 0, v = 0;
@@ -146,7 +148,7 @@ static void touch_task(void *) {
     battery_poll();
     ht_bus_unlock();
     if (millis() - exio_at >= 100) exio_at = millis(), hp_motion_poll(ht_exio());
-    if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60))) {  // 60 мс без отчётов — палец убрали
+    if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60))) {  // 60 ms without reports — the finger is gone
       if (hist_n) release("timeout");
       continue;
     }
@@ -158,7 +160,7 @@ static void touch_task(void *) {
     ht_bus_unlock();
     if (!ok) continue;
     const int n = b[0] & 0x0F;
-    if (!n || n > 2 || (rev == HALO_REV_V1 && (b[1] >> 6) == 1)) {  // никого или (FT3168) событие «поднят»
+    if (!n || n > 2 || (rev == HALO_REV_V1 && (b[1] >> 6) == 1)) {  // nobody, or (FT3168) a "lifted" event
       release("lift");
       continue;
     }
@@ -226,13 +228,13 @@ bool ht_bus_begin() {
   if (i2c_new_master_bus(&bc, &bus) != ESP_OK) return LOG("board: I2C bus FAILED\n"), false;
   exio = ht_i2c_device(0x20);
   if (!exio) return LOG("board: IO expander TCA9554 NOT FOUND\n"), false;
-  // Выходы: EXIO0–2 (сброс панели, её питание, сброс тача) и EXIO7 (CS карты — высокий); остальные — входы
-  reg_write(exio, 0x01, 0x80);  // сначала уровни (сбросы низкие), потом направление — без рывка
+  // Outputs: EXIO0–2 (panel reset, its power, touch reset) and EXIO7 (card CS — high); the rest are inputs
+  reg_write(exio, 0x01, 0x80);  // levels first (resets low), then the direction — no glitch
   reg_write(exio, 0x03, 0x78);
   delay(20);
-  reg_write(exio, 0x01, 0x87);  // всё высоким: панель питается, сбросы отпущены
+  reg_write(exio, 0x01, 0x87);  // everything high: the panel is powered, the resets released
   delay(150);
-  // Ревизия — по тачу
+  // Revision — by the touch chip
   for (uint8_t a : {(uint8_t)0x15, (uint8_t)0x38})
     if (i2c_master_probe(bus, a, 50) == ESP_OK) {
       tp_addr = a, rev = a == 0x15 ? HALO_REV_V2 : HALO_REV_V1;
@@ -253,12 +255,12 @@ bool ht_begin() {
   if (tp_addr) {
     dc.device_address = tp_addr;
     found = i2c_master_bus_add_device(bus, &dc, &dev) == ESP_OK;
-    // Отчёт на каждый кадр тача, пока палец на экране (не только при изменениях: палец, держащий на месте, иначе
-    // «отпускался» бы по тишине через 60 мс)
+    // A report on every touch frame while the finger is on the screen (not only on changes: otherwise a finger held
+    // still would be "released" by the silence after 60 ms)
     if (found && rev == HALO_REV_V2) reg_write(dev, 0xFA, 0x40);
     if (found && rev == HALO_REV_V1) reg_write(dev, 0xA4, 0x01);
   }
-  // Чип питания: прерывания короткого и долгого нажатия PWR (регистр 0x41, биты 3 и 2), старые флаги — сбросить
+  // Power chip: interrupts for a short and a long PWR press (register 0x41, bits 3 and 2); clear the old flags
   dc.device_address = 0x34;
   if (i2c_master_probe(bus, 0x34, 50) == ESP_OK && i2c_master_bus_add_device(bus, &dc, &pmu) == ESP_OK) {
     uint8_t reg = 0x41, en = 0;
@@ -266,8 +268,8 @@ bool ht_begin() {
     const uint8_t w[2] = {0x41, (uint8_t)(en | 0x0C)}, c[2] = {0x49, 0x0F};
     i2c_master_transmit(pmu, w, 2, 20);
     i2c_master_transmit(pmu, c, 2, 20);
-    pmu_set_bits(0x30, 0x01), pmu_set_bits(0x68, 0x01), pmu_set_bits(0x18, 0x08);  // АЦП батареи, её поиск, топливомер
-    // Вывод TS — не датчик температуры (XPowersLib disableTSPinMeasure): функция «внешний вход», его АЦП выключен
+    pmu_set_bits(0x30, 0x01), pmu_set_bits(0x68, 0x01), pmu_set_bits(0x18, 0x08);  // battery ADC, detection, fuel gauge
+    // The TS pin is not a temperature sensor (XPowersLib disableTSPinMeasure): function "external input", its ADC off
     const uint8_t ts = pmu_reg(0x50);
     reg_write(pmu, 0x50, (ts & 0xF0) | 0x10);
     reg_write(pmu, 0x30, pmu_reg(0x30) & ~0x02);
@@ -279,7 +281,7 @@ bool ht_begin() {
     LOG("battery: %s, %d%%, %u mV, usb %s, %s\n", b.present ? "present" : "none", b.percent, b.mv, b.usb ? "yes" : "no",
         b.charging ? "charging" : "not charging");
   });
-  halo_command("pwr", [](const char *a) {  // pwr / pwr long — то же, что нажатие кнопки PWR
+  halo_command("pwr", [](const char *a) {  // pwr / pwr long — the same as pressing the PWR button
     __atomic_fetch_or(&pwr_ev, strstr(a, "long") ? HALO_PWR_LONG : HALO_PWR_CLICK, __ATOMIC_RELAXED);
   });
 

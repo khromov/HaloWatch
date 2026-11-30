@@ -1,36 +1,36 @@
-// Слой интерфейса Halo: палец (настоящий и искусственный), точные пружины, элементы с учётом изменений, страницы.
+// Halo's UI layer: the finger (real and synthetic), exact springs, items with change tracking, pages.
 #include "halo_internal.h"
 
 #pragma GCC optimize("O3", "fast-math")
 
-// ---------- Пружины ----------
+// ---------- Springs ----------
 HaloSpringK halo_spring(float response, float damping) {
   const float dt = 1.0f / 60, w = 2 * HALO_PI / response, zw = damping * w, e = expf(-zw * dt);
   HaloSpringK k;
-  if (damping < 0.999f) {  // с перелётом
+  if (damping < 0.999f) {  // with overshoot
     const float wd = w * sqrtf(1 - damping * damping), c = cosf(wd * dt), s = sinf(wd * dt);
     k = {e * (c + zw / wd * s), e * s / wd, -e * w * w / wd * s, e * (c - zw / wd * s)};
-  } else {  // без перелёта (критическое затухание)
+  } else {  // no overshoot (critical damping)
     k = {e * (1 + w * dt), e * dt, -e * w * w * dt, e * (1 - w * dt)};
   }
   return k;
 }
 
 void halo_spring_run(HaloSpring &s, const HaloSpringK &k, float dt) {
-  int n = (int)(dt * 60 + 0.5f);  // кадр задержался — несколько точных шагов
+  int n = (int)(dt * 60 + 0.5f);  // a frame was late — several exact steps
   n = n < 1 ? 1 : n > 6 ? 6 : n;
   for (int i = 0; i < n; i++) {
     const float d = s.x - s.target, nd = k.m00 * d + k.m01 * s.v;
     s.v = k.m10 * d + k.m11 * s.v;
     s.x = s.target + nd;
   }
-  // У цели — точно в цель: иначе «почти 1» тянет за собой масштабирование и перерисовку без конца
+  // At the target — exactly on it: otherwise "almost 1" drags scaling and redrawing along with it forever
   if (fabsf(s.x - s.target) < 0.0015f && fabsf(s.v) < 0.02f) s.x = s.target, s.v = 0;
 }
 
-// ---------- Кривые ----------
+// ---------- Curves ----------
 void halo_ease_make(HaloEase &e, float x1, float y1, float x2, float y2) {
-  for (int i = 0; i <= 64; i++) {  // для каждого t ищем параметр кривой u, где x(u) = t (делением пополам)
+  for (int i = 0; i <= 64; i++) {  // for each t find the curve parameter u where x(u) = t (by bisection)
     const float t = i / 64.0f;
     float lo = 0, hi = 1, u = t;
     for (int k = 0; k < 30; k++) {
@@ -49,13 +49,13 @@ float halo_rubber(float d, float k) {
   return d < 0 ? -r : r;
 }
 
-// ---------- Палец ----------
+// ---------- Finger ----------
 HaloFinger halo_finger;
 
 static volatile bool syn_req, syn_lin_req;
 static volatile float syn_arg[5];
 static struct {
-  bool on, lin;  // lin — с постоянной скоростью и отпускает на ходу (бросок), иначе — разгон и торможение
+  bool on, lin;  // lin — at a constant speed and lifts mid-motion (a fling), otherwise — speeds up and slows down
   float t, dur, x0, y0, x1, y1;
 } syn;
 static uint32_t syn_us;
@@ -66,11 +66,11 @@ static void syn_start(float x0, float y0, float x1, float y1, float dur, bool li
   syn_req = true;
 }
 
-// Где палец: искусственный (по часам анимаций) или настоящий (по отчётам тача, скорость — по последним 60 мс)
+// Where the finger is: synthetic (by the animation clock) or real (by the touch reports, velocity over the last 60 ms)
 static bool finger_now(float *x, float *y, float *vx, float *vy) {
   if (syn_req) {
-    // Прошлый жест ещё идёт — сначала кадр «палец поднят», как у настоящего пальца: иначе новый жест — продолжение
-    // старого (палец перепрыгивает, а хозяин жеста — прежний)
+    // The previous gesture is still going — first a "finger up" frame, as with a real finger: otherwise the new gesture
+    // is a continuation of the old one (the finger jumps, and the gesture's owner stays the previous one)
     if (syn.on) {
       syn.on = false;
       return false;
@@ -87,7 +87,7 @@ static bool finger_now(float *x, float *y, float *vx, float *vy) {
       syn.on = false;
       return false;
     }
-    const float u = syn.t / syn.dur, e = syn.lin ? u : u * u * (3 - 2 * u);  // ровно или с разгоном и торможением
+    const float u = syn.t / syn.dur, e = syn.lin ? u : u * u * (3 - 2 * u);  // evenly or speeding up and slowing down
     *x = syn.x0 + (syn.x1 - syn.x0) * e, *y = syn.y0 + (syn.y1 - syn.y0) * e;
     const float de = syn.lin ? 1 / syn.dur : 6 * u * (1 - u) / syn.dur;
     *vx = (syn.x1 - syn.x0) * de, *vy = (syn.y1 - syn.y0) * de;
@@ -104,17 +104,18 @@ static bool finger_now(float *x, float *y, float *vx, float *vy) {
   } else {
     *vx = *vy = 0;
   }
-  // Где палец был в момент hf_finger_t — он на одном расстоянии до показа кадра (движок, halo_frame.cpp). Отчёты тача
-  // идут ~100 раз в секунду не в такт экрану; раньше брали последний и дотягивали по скорости до «сейчас» (не больше
-  // 8 мс) — страница погоды под пальцем шла неровными шагами: 6 px ± 2,7. Теперь, как в Android: между двумя
-  // отчётами — по прямой, после последнего — дотянуть по скорости (не больше 8 мс): ± 0,5 px, палец на 9 мс позже
+  // Where the finger was at hf_finger_t — always the same time before the frame is shown (the engine,
+  // halo_frame.cpp). Touch reports come ~100 times a second, out of step with the screen; it used to take the last one
+  // and extrapolate it by velocity to "now" (at most 8 ms) — the weather page under the finger moved in uneven steps:
+  // 6 px ± 2.7. Now, as in Android: between two reports — a straight line, after the last one — extrapolate by
+  // velocity (at most 8 ms): ± 0.5 px, the finger 9 ms later
   const uint32_t ft = hf_finger_t;
-  int j = 0;  // s[j] — первый отчёт не позже ft (или самый старый)
+  int j = 0;  // s[j] — the first report not later than ft (or the oldest)
   while (j + 1 < n && (int32_t)(s[j].t_us - ft) > 0) j++;
   if (j == 0) {
     const float ahead = fminf((int32_t)(ft - s[0].t_us) / 1e6f, 0.008f);
     *x = s[0].x + *vx * ahead, *y = s[0].y + *vy * ahead;
-  } else if ((int32_t)(s[j].t_us - ft) > 0) {  // палец коснулся позже ft — первое касание как есть
+  } else if ((int32_t)(s[j].t_us - ft) > 0) {  // the finger touched after ft — the first touch as is
     *x = s[j].x, *y = s[j].y;
   } else {
     const float u = (float)(int32_t)(ft - s[j].t_us) / (float)(int32_t)(s[j - 1].t_us - s[j].t_us);
@@ -126,7 +127,7 @@ static bool finger_now(float *x, float *y, float *vx, float *vy) {
 
 static volatile bool touch_on = true;
 static bool raw_was, touch_blocked;
-static bool swallow;  // касание разбудило плату (halo_power.cpp): не нажатие, пока палец не отпустят
+static bool swallow;  // a touch woke the board (halo_power.cpp): not a press until the finger is lifted
 
 void hu_swallow_touch() {
   swallow = true;
@@ -149,7 +150,7 @@ bool halo_finger_blocked() {
 void halo_finger_update() {
   HaloFinger &f = halo_finger;
   float x, y, vx, vy;
-  // Погашенный экран и выключенные касания (блокировка) пальца не видят; касание при выключенных — отметить
+  // A dark screen and disabled touches (lock) don't see the finger; a touch while they are disabled — flag it
   const bool raw = finger_now(&x, &y, &vx, &vy);
   if (!raw) swallow = false;
   const bool down = raw && !swallow && halo_display_is_on() && touch_on;
@@ -191,33 +192,33 @@ static void finger_commands() {
   });
   halo_command("drag", [](const char *a) {
     float x0, y0, x1, y1, ms = 280;
-    if (sscanf(a, "%f %f %f %f %f", &x0, &y0, &x1, &y1, &ms) < 4) return (void)Serial.println("drag X0 Y0 X1 Y1 [мс]");
+    if (sscanf(a, "%f %f %f %f %f", &x0, &y0, &x1, &y1, &ms) < 4) return (void)Serial.println("drag X0 Y0 X1 Y1 [ms]");
     syn_start(x0, y0, x1, y1, ms / 1000);
   });
-  // Бросок: палец идёт с постоянной скоростью и отпускает на ходу — как настоящий свайп (у drag к концу палец
-  // тормозит и отпускает почти без скорости). fling X Y СКОРОСТЬ_PX_С [ПУТЬ_PX] [up|down|left|right]
+  // Fling: the finger moves at a constant speed and lifts mid-motion — like a real swipe (with drag the finger slows
+  // down towards the end and lifts almost without velocity). fling X Y SPEED_PX_S [TRAVEL_PX] [up|down|left|right]
   halo_command("fling", [](const char *a) {
     float x = HALO_CX, y = HALO_CY, v = 1000, len = 120;
     char dir[8] = "down";
-    if (sscanf(a, "%f %f %f %f %7s", &x, &y, &v, &len, dir) < 3) return (void)Serial.println("fling X Y px/s [путь] [up|down|left|right]");
+    if (sscanf(a, "%f %f %f %f %7s", &x, &y, &v, &len, dir) < 3) return (void)Serial.println("fling X Y px/s [travel] [up|down|left|right]");
     const float dx = !strcmp(dir, "left") ? -len : !strcmp(dir, "right") ? len : 0;
     const float dy = !strcmp(dir, "up") ? -len : !strcmp(dir, "down") ? len : 0;
     syn_start(x, y, x + dx, y + dy, len / fmaxf(v, 1), true);
   });
   halo_command("swipe", [](const char *a) {
     const bool edge = strstr(a, "edge");
-    // Жест — на 250 px (вбок — на 230), от края — с 10 px от него
+    // The gesture is 250 px long (sideways — 230), from the edge — starting 10 px from it
     float x0 = HALO_CX, y0 = HALO_CY, x1 = HALO_CX, y1 = HALO_CY;
     if (strstr(a, "up")) y0 = edge ? HALO_H - 10 : HALO_H - 100, y1 = y0 - 250;
     else if (strstr(a, "down")) y0 = edge ? 10 : 100, y1 = y0 + 250;
     else if (strstr(a, "left")) x0 = edge ? HALO_W - 10 : HALO_W - 70, x1 = x0 - 230;
-    else if (strstr(a, "right")) x0 = edge ? 10 : 70, x1 = x0 + 230;  // от левого края — жест назад
+    else if (strstr(a, "right")) x0 = edge ? 10 : 70, x1 = x0 + 230;  // from the left edge — the back gesture
     else return (void)Serial.println("swipe up|down|left|right [edge]");
     syn_start(x0, y0, x1, y1, 0.28f);
   });
 }
 
-// ---------- Элементы ----------
+// ---------- Items ----------
 static inline uint32_t mix(uint32_t h, uint32_t v) {
   return (h ^ v) * 16777619u;
 }
@@ -250,11 +251,11 @@ static void bounds(const HaloItem &it, float b[4]) {
     case HI_RING:
       hw = hh = (it.r + it.w / 2) * s + 1;
       break;
-    case HI_EDGE:  // от верха кнопки до низа круга, по ширине — верх
+    case HI_EDGE:  // from the top of the button to the bottom of the circle, width — the top's
       b[0] = it.x - it.w * s / 2 - 1, b[1] = it.y + (it.r - it.h) * s - 1;
       b[2] = it.x + it.w * s / 2 + 1, b[3] = it.y + it.r * s + 1;
       return;
-    case HI_ARC: {  // средняя линия дуги (концы и точки 12, 3, 6, 9 часов внутри неё) + половина толщины
+    case HI_ARC: {  // the arc's center line (ends and the 12, 3, 6, 9 o'clock points within it) + half the thickness
       const float r = it.r * s, e = it.w * s / 2 + 1;
       float x0 = fminf(sinf(it.a0), sinf(it.a1)), x1 = fmaxf(sinf(it.a0), sinf(it.a1));
       float y0 = fminf(-cosf(it.a0), -cosf(it.a1)), y1 = fmaxf(-cosf(it.a0), -cosf(it.a1));
@@ -284,18 +285,18 @@ void halo_item_commit(HaloItem &it) {
     h = mix(h, qf(it.a0, 4096)), h = mix(h, qf(it.a1, 4096)), h = mix(h, it.on_black);
     h = mix(h, (uint32_t)(uintptr_t)it.on);
     h = mix(h, (uint32_t)(uintptr_t)it.font), h = mix(h, (uint32_t)(uintptr_t)it.mask);
-    // Маска, сделанная на ходу (halo_text_arc): новая — новые пиксели по новому адресу
+    // A mask made on the fly (halo_text_arc): a new one — new pixels at a new address
     if (it.mask) h = mix(h, (uint32_t)(uintptr_t)it.mask->bits), h = mix(h, it.mask->w), h = mix(h, it.mask->h);
     h = mix(h, (uint32_t)(uintptr_t)it.image);
     if (it.text)
       for (const char *p = it.text; *p; p++) h = mix(h, (uint8_t)*p);
   }
-  if (vis == it.shown && (!vis || h == it.hash)) return;  // ничего не изменилось — ничего не рисуем
-  if (it.shown) halo_damage_f(it.b[0], it.b[1], it.b[2], it.b[3]);  // старое место
+  if (vis == it.shown && (!vis || h == it.hash)) return;  // nothing changed — nothing to draw
+  if (it.shown) halo_damage_f(it.b[0], it.b[1], it.b[2], it.b[3]);  // the old place
   it.shown = vis, it.hash = h;
   if (!vis) return;
   bounds(it, it.b);
-  halo_damage_f(it.b[0], it.b[1], it.b[2], it.b[3]);  // новое место
+  halo_damage_f(it.b[0], it.b[1], it.b[2], it.b[3]);  // the new place
 }
 
 volatile bool hp_on;
@@ -303,7 +304,7 @@ uint32_t hp_cyc[2][HP_PARTS];
 
 const HaloItem halo_black{};
 
-// Сплошной цвет под текстом или маской (it.on), −1 — не сплошной: смешивать
+// Solid color under a text or mask (it.on), −1 — not solid: blend
 static int32_t under(const HaloItem &it) {
   const HaloItem *o = it.on;
   if (!o || (it.kind != HI_TEXT && it.kind != HI_MASK)) return -1;
@@ -324,7 +325,7 @@ void halo_item_draw(const HaloItem &it) {
 
 static void item_draw(const HaloItem &it, int32_t bg) {
   const float s = it.scale;
-  if (it.on_black && it.alpha < 0.999f) {  // на чёрном: тусклый цвет вместо смешивания
+  if (it.on_black && it.alpha < 0.999f) {  // on black: a dimmed color instead of blending
     HaloItem d = it;
     const int k = (int)(it.alpha * 256 + 0.5f);
     d.color = halo_dim(it.color, k), d.color2 = halo_dim(it.color2, k), d.alpha = 1, d.on_black = false;
@@ -361,7 +362,7 @@ static void item_draw(const HaloItem &it, int32_t bg) {
   }
 }
 
-// ---------- Страницы ----------
+// ---------- Pages ----------
 static HaloSpringK K_PAGER;
 
 void halo_pager_begin(HaloPager &p, int count) {
@@ -378,15 +379,15 @@ void halo_pager_go(HaloPager &p, int page) {
 
 void halo_pager_update(HaloPager &p, float dt, bool enabled) {
   HaloFinger &f = halo_finger;
-  // Горизонтальный жест не от верхнего и нижнего края — наш: страницы едут за пальцем (у крайних — с «резинкой»)
+  // A horizontal gesture not from the top or bottom edge is ours: pages follow the finger (the end ones with "rubber")
   if (enabled && f.down && f.dragging && f.horiz && f.edge != HALO_EDGE_TOP && f.edge != HALO_EDGE_BOTTOM &&
       halo_finger_claim(&p)) {
     p.drag = true;
     float o = p.page - (f.x - f.x0) / HALO_W;
-    if (o < 0) o = -0.25f * (1 - 1 / (1 - o * 2));  // резинка: чем дальше, тем туже
+    if (o < 0) o = -0.25f * (1 - 1 / (1 - o * 2));  // rubber: the farther, the tighter
     if (o > p.count - 1) o = p.count - 1 + 0.25f * (1 - 1 / (1 + (o - p.count + 1) * 2));
     p.off.x = o, p.off.target = o, p.off.v = -f.vx / HALO_W;
-  } else if (p.drag) {  // отпустили: дальше по скорости или если ушли больше чем на треть
+  } else if (p.drag) {  // released: on to the next by velocity, or if moved more than a third
     p.drag = false;
     const float moved = p.off.x - p.page, v = p.off.v;
     int to = p.page;
@@ -395,7 +396,7 @@ void halo_pager_update(HaloPager &p, float dt, bool enabled) {
     halo_pager_go(p, to);
   }
   if (!p.drag) halo_spring_run(p.off, K_PAGER, dt);
-  // Точки: текущая — белая и чуть больше, остальные — серые; между страницами — плавно
+  // Dots: the current one white and slightly bigger, the rest gray; smoothly between pages
   const float gap = 14, x0 = HALO_CX - (p.count - 1) * gap / 2;
   for (int i = 0; i < p.count; i++) {
     HaloItem &d = p.dots[i];
@@ -412,7 +413,7 @@ void halo_pager_draw(const HaloPager &p) {
 }
 
 void hu_begin() {
-  K_PAGER = halo_spring(0.1405f, 1.0f);  // доводка страниц (Horologist, жёсткость 2000)
+  K_PAGER = halo_spring(0.1405f, 1.0f);  // page settling (Horologist, stiffness 2000)
   finger_commands();
-  halo_trace_name(TR_FINGER, "finger", 'i');  // настоящий палец в кадре: время — момент, x × 64, y (trace.py сверяет)
+  halo_trace_name(TR_FINGER, "finger", 'i');  // real finger in a frame: time — the moment, x × 64, y (trace.py checks)
 }

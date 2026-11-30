@@ -1,7 +1,5 @@
 # HaloWatch
 
-**English** · [Русский](README.ru.md)
-
 A watch firmware for the round **Waveshare ESP32-S3-Touch-AMOLED-1.75C** (466 × 466 AMOLED, touch, speaker,
 battery). The look and the motion are modeled on **Wear OS**, using only open sources (see [Credits](#credits)).
 

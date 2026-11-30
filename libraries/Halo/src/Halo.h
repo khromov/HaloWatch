@@ -1,18 +1,19 @@
-// Halo — своя библиотека интерфейса для Waveshare ESP32-S3-Touch-AMOLED-1.8, с нуля и под это железо.
-// Без LVGL, Arduino_GFX и библиотек датчиков: свой драйвер экрана SH8601 (QSPI + DMA), свой драйвер тача FT3168,
-// расширитель выводов TCA9554, свой движок кадров и рисование. От Arduino — только setup()/loop() и Serial для команд.
-// Экран — прямоугольник 368 × 448 со скруглёнными углами (HALO_CORNER); до этой платы Halo был для круглой 1.75C.
+// Halo — our own UI library for the Waveshare ESP32-S3-Touch-AMOLED-1.8, written from scratch for this hardware.
+// No LVGL, Arduino_GFX or sensor libraries: its own display driver (CO5300 or SH8601, QSPI + DMA), its own touch
+// driver (CST820 or FT3168), the TCA9554 IO expander, its own frame engine and drawing. From Arduino — only
+// setup()/loop() and Serial for commands.
+// The screen is a 368 × 448 rectangle with rounded corners (HALO_CORNER); earlier Halo was for the round 1.75C.
 //
-// Главное отличие от AmoledMotion: на экран уходит только то, что изменилось. У дисплея своя память, а шина —
-// узкое место (полный круг — 9,6 мс из 16,7, docs/instruments.md). Скетч сообщает, где изменилось
-// (halo_damage), движок перерисовывает и отправляет только пачки строк с изменениями, а если не изменилось
-// ничего — кадр не рисуется вовсе.
+// The main difference from AmoledMotion: only what has changed goes to the screen. The display has its own memory,
+// and the bus is the bottleneck (the full 368×448 screen is ~8.2 ms of bus time out of 16.7 at 80 MHz,
+// docs/instruments.md). The sketch reports where things changed (halo_damage), the engine redraws and sends only the
+// bands of rows with changes, and if nothing changed the frame is not drawn at all.
 //
-// Кадр (как в AmoledMotion, docs/smooth-motion.md, раздел 17):
-//   сигнал TE → пачки по 16 строк с изменениями: каждое ядро рисует свою часть прямо в DMA-буфер → очередь DMA
-//   → update(dt) — состояние следующего кадра (ядро 1), пока ждём следующий TE.
+// A frame (as in AmoledMotion, docs/smooth-motion.md, section 17):
+//   TE signal → the 16-row bands with changes: each core draws its part straight into a DMA buffer → DMA queue
+//   → update(dt) — the next frame's state (core 1), while waiting for the next TE.
 //
-// Пример:
+// Example:
 //   static float x = 100;
 //   static void update(float dt) { x += 60 * dt; halo_damage_all(); }
 //   static void draw() { halo_circle(x, HALO_CY, 30, 0x40C4FF); }
@@ -28,131 +29,135 @@
 
 #define HALO_W 368
 #define HALO_H 448
-#define HALO_CX (HALO_W / 2.0f)  // середина экрана
+#define HALO_CX (HALO_W / 2.0f)  // the middle of the screen
 #define HALO_CY (HALO_H / 2.0f)
-// Углы видимой части панели скруглены: экран в переходах (уменьшенный) обрезается по такому же прямоугольнику
+// The corners of the panel's visible area are rounded: a screen shrunk in a transition is clipped to the same rectangle
 #define HALO_CORNER 44.0f
-#define HALO_ROWS 16                                // строк в пачке
+#define HALO_ROWS 16                                // rows per band
 #define HALO_BANDS ((HALO_H + HALO_ROWS - 1) / HALO_ROWS)
-#define HALO_HOT IRAM_ATTR __attribute__((noinline))  // горячий код рисования — во внутренней памяти
+#define HALO_HOT IRAM_ATTR __attribute__((noinline))  // hot drawing code — in internal memory
 
-// ---------- Запуск ----------
+// ---------- Startup ----------
 struct HaloConfig {
-  const char *name = "halo";  // "<name> start" в журнале и начало строки скорости
+  const char *name = "halo";  // "<name> start" in the log and the start of the fps line
   uint8_t brightness = 180;   // 0..255
-  uint32_t bus_hz = 80000000; // шина дисплея: 80 МГц — весь экран за 4,1 мс
-  uint8_t buffers = 3;        // DMA-буферов по 12 КБ внутренней памяти
-  bool two_cores = true;      // широкие пачки рисуют два ядра
+  uint32_t bus_hz = 80000000; // display bus: 80 MHz — the whole screen in ~8.2 ms (V1: capped at 40 MHz)
+  uint8_t buffers = 3;        // DMA buffers of 12 KB of internal memory each
+  bool two_cores = true;      // wide bands are drawn by both cores
   bool touch = true;
-  uint16_t report_ms = 5000;  // строка скорости в журнал (0 — не писать)
+  uint16_t report_ms = 5000;  // fps line to the log (0 — don't write it)
 };
-typedef void (*HaloUpdate)(float dt);  // ядро 1, раз в кадр: анимации, палец → halo_damage
-typedef void (*HaloDraw)();            // оба ядра, на каждую пачку с изменениями: нарисовать всё, что её задевает
+typedef void (*HaloUpdate)(float dt);  // core 1, once a frame: animations, finger → halo_damage
+typedef void (*HaloDraw)();            // both cores, for each band with changes: draw everything that touches it
 bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &cfg = HaloConfig());
-void halo_loop();  // в loop(): команды из порта, журнал, приборы
+void halo_loop();  // in loop(): commands from the port, the log, instruments
 void halo_brightness(uint8_t level);
-// Экран: погасить панель (команда 0x28) — плата работает дальше, кадры рисуются в память панели, касания не
-// берутся; включить — снова видна (0x29). Яркость плавно — halo_brightness в каждом кадре
+// Screen: turn the panel off (command 0x28) — the board keeps running, frames are drawn into the panel's memory,
+// touches are not taken; on — visible again (0x29). For a smooth brightness change — halo_brightness every frame
 void halo_display_on(bool on);
 bool halo_display_is_on();
-bool halo_boot_click();  // кнопку BOOT (GPIO0) нажали — в этом кадре, раз на нажатие (команда boot — то же из порта)
-// Кнопка PWR — её читает чип питания AXP2101 (опрос раз в 100 мс): что было с прошлого вызова — биты HALO_PWR_*.
-// Короткое — после отпускания; долгое — через ~1,5 с, пока ещё держат (держать 6–10 с — плата выключится аппаратно).
-// Команды pwr и pwr long — то же из порта. Нужен тач (cfg.touch): чип на его шине
+bool halo_boot_click();  // BOOT (GPIO0) pressed — in this frame, once per press (command boot — the same from the port)
+// The PWR button — read by the AXP2101 power chip (polled every 100 ms): what happened since the last call — HALO_PWR_*
+// bits. A short press — after release; a long one — after ~1.5 s, while it is still held (hold 6–10 s and the board
+// powers off in hardware). The pwr and pwr long commands — the same from the port. Needs touch (cfg.touch): the chip
+// is on its bus
 enum : uint8_t { HALO_PWR_CLICK = 1, HALO_PWR_LONG = 2 };
 uint8_t halo_pwr_event();
-// Батарея — от того же чипа питания, раз в 2 с (из любой задачи; команда battery — в журнал)
+// Battery — from the same power chip, every 2 s (from any task; the battery command — to the log)
 struct HaloBattery {
-  bool ok;          // чип питания ответил (ok = false — данных ещё нет)
-  bool present;     // батарея подключена
-  bool usb;         // питание от USB
-  bool charging;    // заряжается
-  int8_t percent;   // 0..100 («топливомер» чипа), −1 — нет батареи
-  uint16_t mv;      // напряжение батареи
+  bool ok;          // the power chip answered (ok = false — no data yet)
+  bool present;     // battery connected
+  bool usb;         // powered from USB
+  bool charging;    // charging
+  int8_t percent;   // 0..100 (the chip's "fuel gauge"), −1 — no battery
+  uint16_t mv;      // battery voltage
 };
 HaloBattery halo_battery();
-// Общая шина I2C (тач, расширитель выводов, AXP2101, кодек, часы PCF85063, датчик движения QMI8658 — 0x6B), 400 кГц:
-// устройство на ней (nullptr — не ответило) и его регистры. Драйвер шины сам чередует задачи — звать можно из любой
+// The shared I2C bus (touch, IO expander, AXP2101, codec, PCF85063 clock, QMI8658 motion sensor — 0x6B), 400 kHz:
+// a device on it (nullptr — did not answer) and its registers. The bus driver interleaves tasks itself — call from any
 struct i2c_master_dev_t;
 typedef i2c_master_dev_t *HaloI2c;
 HaloI2c halo_i2c(uint8_t addr);
 bool halo_i2c_write(HaloI2c d, uint8_t reg, uint8_t val);
 bool halo_i2c_read(HaloI2c d, uint8_t reg, uint8_t *buf, int n);
-// Часы реального времени PCF85063 (0x51): время идёт и при выключенной плате, пока есть батарея или USB. Секунды
-// «настенного» времени (как UTC, без пояса). Прочитать — false, если чипа нет или время не верно (не ставили или
-// пропадало питание); можно звать и до halo_begin
+// The PCF85063 real-time clock (0x51): time keeps running with the board off, as long as there is a battery or USB.
+// Seconds of "wall" time (like UTC, no time zone). Read — false if there is no chip or the time is invalid (never set,
+// or power was lost); can be called before halo_begin too
 bool halo_rtc_read(time_t *t);
 bool halo_rtc_write(time_t t);
-// Звук: динамик (кодек ES8311 + усилитель). fill(buf, n) зовёт задача звука (ядро 0): положить n отсчётов моно 16 бит,
-// вернуть сколько положил (меньше n — дальше тишина; тишина дольше 150 мс — усилитель выключен). Частота — для
-// MCLK = 256·fs (16 000 … 48 000). Нужен тач (cfg.touch): кодек на его шине. Начинать, когда звук понадобился:
-// I2S берёт ~6 КБ внутренней памяти
+// Sound: the speaker (ES8311 codec + amplifier). fill(buf, n) is called by the audio task (core 0): put n mono 16-bit
+// samples, return how many it put (fewer than n — silence after that; silence longer than 150 ms — the amplifier is
+// switched off). The rate — such that MCLK = 256·fs (16000 … 48000). Needs touch (cfg.touch): the codec is on its
+// bus. Start when sound is needed: I2S takes ~6 KB of internal memory
 typedef int (*HaloAudioFill)(int16_t *buf, int n);
 bool halo_audio_begin(HaloAudioFill fill, int sample_rate = 22050);
-void halo_audio_volume(int v);  // 0..100 (громкость кодека; 60 — как в AmoledAudio)
+void halo_audio_volume(int v);  // 0..100 (codec volume; 60 — as in AmoledAudio)
 int halo_audio_get_volume();
-// Касания: выключить (блокировка) — палец не виден никому; halo_finger_blocked() — коснулись, пока выключены (раз на
-// касание: показать подсказку)
+// Touches: off (lock) — the finger is invisible to everyone; halo_finger_blocked() — touched while they are off (once
+// per touch: show a hint)
 void halo_touch_on(bool on);
 bool halo_touch_is_on();
 bool halo_finger_blocked();
 
-// ---------- Сон: лёгкий сон ESP32 (docs/halo.md, раздел 12) ----------
-// Память и программа остаются — проснувшись, плата продолжает с того же места, картинка через ~20–35 мс. Уснуть —
-// halo_sleep(мс) из update: плата заснёт, когда кадр уйдёт на экран. Экран — каким его оставил скетч: погасить заранее
-// (halo_display_on(false)) или оставить тусклые часы — панель держит картинку сама. Будят касание (оно не нажимает
-// ничего, пока палец не отпустят), BOOT (тоже не считается нажатием), движение (если halo_motion_begin) и таймер
-// (мс > 0). В следующем update — halo_woke(). От USB плата по умолчанию не спит по-настоящему (порт после сна молчит,
-// спящую не прошить), а только «притворяется»: те же пробуждения, тот же halo_woke(), кадры идут как обычно.
-// Кнопка PWR не будит: её сигнал к ESP32 не подведён (только к расширителю выводов). Время во сне считает быстрый RC-генератор ÷ 256: ~0,03 %
-// (по умолчанию медленный — спешил на 0,5 %)
+// ---------- Sleep: ESP32 light sleep (docs/halo.md, section 12) ----------
+// Memory and program stay — once awake, the board goes on from the same place, the picture is back in ~20–35 ms. To
+// sleep — halo_sleep(ms) from update: the board falls asleep once the frame is on the screen. The screen stays as the
+// sketch left it: turn it off beforehand (halo_display_on(false)) or leave a dim clock — the panel keeps the picture
+// by itself. Woken by a touch (it presses nothing until the finger is lifted), BOOT (not counted as a press either),
+// motion (if halo_motion_begin) and a timer (ms > 0). The next update sees halo_woke(). On USB power the board by
+// default does not really sleep (after sleep the port goes quiet, a sleeping board can't be flashed), it only
+// "pretends": the same wake-ups, the same halo_woke(), frames go on as usual.
+// The PWR button does not wake it: its signal does not reach the ESP32 (only the IO expander). Time during sleep is
+// counted by the fast RC oscillator ÷ 256: ~0.03 % (the default, the slow one, ran 0.5 % fast)
 enum : uint8_t { HALO_WAKE_TOUCH = 1, HALO_WAKE_BOOT, HALO_WAKE_MOTION, HALO_WAKE_TIMER };
-void halo_sleep(uint32_t ms = 0);  // из update; уже спит («притворяясь») — только новый таймер
-uint8_t halo_woke();               // в update: первый кадр после сна — чем разбудили (HALO_WAKE_*), иначе 0
-bool halo_asleep();                // «притворяется» спящей (от USB): update идёт, но скетчу лучше ничего не менять
-void halo_sleep_on_usb(bool on);   // спать по-настоящему и от USB (проверки; по умолчанию нет)
-void halo_stay_awake(bool hold);   // не засыпать по-настоящему, пока держат (Wi-Fi, звук): счётчик, true/false парами
-// Датчик движения QMI8658 (I2C 0x6B): «пробуждение по движению» — сам следит за акселерометром и переключает INT1
-// на каждом отсчёте выше порога (128 раз в секунду). Лежащая плата при 150 мг молчит, подъём — срабатывает. INT1 на
-// этой плате — только на расширителе выводов: его опрашивают (без сна — раз в 100 мс, во сне — таймером раз в 250 мс).
-// Будит, только если плата перед этим пролежала спокойно 1,5 с: усыпили в руке (BOOT) — не проснётся, пока её не
-// положат и снова не возьмут.
-// Звать в setup (ждёт датчик до 0,5 с); других данных датчик в этом режиме не даёт. Команда motion — счёт и INT1
+void halo_sleep(uint32_t ms = 0);  // from update; already asleep ("pretending") — only a new timer
+uint8_t halo_woke();               // in update: the first frame after sleep — what woke it (HALO_WAKE_*), otherwise 0
+bool halo_asleep();                // "pretending" to sleep (on USB): update runs, but the sketch should change nothing
+void halo_sleep_on_usb(bool on);   // really sleep on USB too (for tests; off by default)
+void halo_stay_awake(bool hold);   // don't really sleep while held (Wi-Fi, sound): a counter, true/false in pairs
+// The QMI8658 motion sensor (I2C 0x6B): "wake on motion" — it watches the accelerometer by itself and toggles INT1 on
+// every sample above the threshold (128 times a second). A board lying still stays quiet at 150 mg, picking it up
+// triggers it. INT1 on this board goes only to the IO expander: it is polled (awake — every 100 ms, in sleep — by a
+// timer every 250 ms).
+// It wakes only if the board lay still for 1.5 s before: put to sleep in the hand (BOOT) — it won't wake until it is
+// put down and picked up again.
+// Call in setup (waits for the sensor for up to 0.5 s); the sensor gives no other data in this mode. The motion
+// command — the count and INT1
 bool halo_motion_begin(int mg = 150);
-uint32_t halo_motion_count();      // сколько раз сработал с запуска (растёт, пока плату двигают)
+uint32_t halo_motion_count();      // how many times it fired since start (grows while the board is being moved)
 
-// ---------- Что изменилось ----------
-// Область (включительно) перерисуется в следующем кадре. Звать из update (или из команд — тоже можно).
-// Если в кадре изменений нет — он не рисуется и ничего не уходит на шину.
+// ---------- What changed ----------
+// The area (inclusive) is redrawn in the next frame. Call from update (from commands is fine too).
+// If a frame has no changes, it is not drawn and nothing goes to the bus.
 void halo_damage(int x0, int y0, int x1, int y1);
-void halo_damage_f(float x0, float y0, float x1, float y1);  // дробные края — с запасом в пиксель
+void halo_damage_f(float x0, float y0, float x1, float y1);  // fractional edges — with a pixel of margin
 void halo_damage_all();
 
-// ---------- Пачка, которую сейчас рисует эта задача ----------
+// ---------- The band this task is drawing now ----------
 struct HaloBand {
-  uint16_t *buf;  // DMA-буфер в формате дисплея
-  int y, rows;    // строки пачки
-  int x0, x1;     // столбцы, которые рисует ЭТА задача (только их и трогать)
-  int bx, w;      // первый столбец буфера и его ширина
+  uint16_t *buf;  // DMA buffer in the display's format
+  int y, rows;    // the band's rows
+  int x0, x1;     // the columns THIS task draws (touch only those)
+  int bx, w;      // the buffer's first column and its width
 };
 extern __thread HaloBand hb;
 static inline uint16_t *halo_row(int y) {
   return hb.buf + (y - hb.y) * hb.w - hb.bx;
 }
-static inline bool halo_hits(float x0, float y0, float x1, float y1) {  // задевает ли фигура свою часть пачки
+static inline bool halo_hits(float x0, float y0, float x1, float y1) {  // does the shape touch this task's band part
   return y1 >= hb.y && y0 < hb.y + hb.rows && x1 >= hb.x0 && x0 <= hb.x1;
 }
 
-// ---------- Цвет: RGB565 в порядке дисплея (старший байт первым) ----------
+// ---------- Color: RGB565 in display order (high byte first) ----------
 static inline uint16_t halo_565(uint32_t rgb) {
   const uint16_t c = ((rgb >> 8) & 0xF800) | ((rgb >> 5) & 0x07E0) | ((rgb >> 3) & 0x001F);
   return __builtin_bswap16(c);
 }
-// Цвет × яркость k (0..256) — «на чёрном» это и есть прозрачность
+// Color × brightness k (0..256) — "on black" this is exactly opacity
 static inline uint32_t halo_dim(uint32_t rgb, int k) {
   return (((rgb >> 16 & 255) * k >> 8) << 16) | (((rgb >> 8 & 255) * k >> 8) << 8) | ((rgb & 255) * k >> 8);
 }
-// Смешать пиксель с цветом (r5, g6, b5 уже в 565) с прозрачностью a 0..256
+// Blend a pixel with a color (r5, g6, b5 already in 565) at opacity a 0..256
 static inline void halo_blend(uint16_t *p, int r5, int g6, int b5, int a) {
   const uint32_t v = __builtin_bswap16(*p);
   int R = v >> 11, G = (v >> 5) & 63, B = v & 31;
@@ -161,132 +166,138 @@ static inline void halo_blend(uint16_t *p, int r5, int g6, int b5, int a) {
   B += ((b5 - B) * a + 128) >> 8;
   *p = __builtin_bswap16((R << 11) | (G << 5) | B);
 }
-// Залить x0..x1 строки одним цветом — по два пикселя за запись
+// Fill x0..x1 of a row with one color — two pixels per write
 static inline void halo_span(uint16_t *row, int x0, int x1, uint16_t c) {
   if (x0 > x1) return;
   uint16_t *p = row + x0, *e = row + x1 + 1;
   if ((uintptr_t)p & 2) *p++ = c;
   const uint32_t cc = c | ((uint32_t)c << 16);
   uint32_t *q = (uint32_t *)p;
-  int n = (e - p) >> 1;  // слов по два пикселя; по 8 слов за проход цикла
+  int n = (e - p) >> 1;  // two-pixel words; 8 words per loop pass
   for (; n >= 8; n -= 8, q += 8) q[0] = cc, q[1] = cc, q[2] = cc, q[3] = cc, q[4] = cc, q[5] = cc, q[6] = cc, q[7] = cc;
   for (; n > 0; n--) *q++ = cc;
   if ((uint16_t *)q < e) *(uint16_t *)q = c;
 }
 
-// ---------- Рисование (только внутри draw) ----------
-// Цвета — 0xRRGGBB, alpha — 0..1. Края фигур сглажены.
-void halo_rect(int x0, int y0, int x1, int y1, uint32_t rgb);                                   // непрозрачный
-void halo_rrect(float x0, float y0, float x1, float y1, float r, uint32_t rgb, float alpha = 1);  // скруглённый
+// ---------- Drawing (only inside draw) ----------
+// Colors are 0xRRGGBB, alpha is 0..1. Shape edges are antialiased.
+void halo_rect(int x0, int y0, int x1, int y1, uint32_t rgb);                                   // opaque
+void halo_rrect(float x0, float y0, float x1, float y1, float r, uint32_t rgb, float alpha = 1);  // rounded
 void halo_circle(float cx, float cy, float r, uint32_t rgb, float alpha = 1);
-// Кольцо радиуса r (по середине толщины) толщиной w: дуга от 12 часов по часовой на долю frac (0..1) цветом rgb,
-// остальное — дорожка track (0 — без дорожки); круглые концы дуги
+// A ring of radius r (at the middle of its thickness) and thickness w: an arc from 12 o'clock clockwise over the
+// fraction frac (0..1) in color rgb, the rest is the track (0 — no track); the arc has round ends
 void halo_ring(float cx, float cy, float r, float w, float frac, uint32_t rgb, uint32_t track = 0, float alpha = 1);
-// Дуга с круглыми концами от угла a0 до a1 (радианы от 12 часов по часовой, a0 < a1) по окружности радиуса r,
-// толщина 2·hw: индикатор прокрутки у края, «червяк» точек страниц
+// An arc with round ends from angle a0 to a1 (radians from 12 o'clock clockwise, a0 < a1) along a circle of radius r,
+// thickness 2·hw: the scroll indicator at the edge, the "worm" of the page dots
 void halo_arc(float cx, float cy, float r, float hw, float a0, float a1, uint32_t rgb, float alpha = 1);
-// Кнопка у края (EdgeButton): плашка шириной 2·hw от строки top со скруглёнными верхними углами rc, а бока и низ — по
-// эллипсу с центром (cx, cy): по вертикали R (низ — по кругу экрана), по горизонтали R − pad (бока — с отступом pad);
-// стык плашки с эллипсом скруглён радиусом f
+// Edge button (EdgeButton): a pill 2·hw wide from row top with rounded top corners rc, while the sides and the bottom
+// follow an ellipse centered at (cx, cy): R vertically (the bottom follows the screen circle), R − pad horizontally
+// (the sides are inset by pad); the joint of the pill and the ellipse is rounded with radius f
 void halo_edge(float cx, float cy, float R, float top, float hw, float rc, float pad, float f, uint32_t rgb,
                float alpha = 1);
-// Всё, что уже нарисовано в пачке вне круга, — чёрным (край сглажен): экран, уменьшенный в переходе, остаётся круглым
+// Everything already drawn in the band outside the circle — to black (antialiased edge): a screen shrunk in a
+// transition stays round
 void halo_clip_circle(float cx, float cy, float r);
-// То же вне прямоугольника со скруглёнными углами (центр, половины сторон, радиус углов): так обрезается уменьшенный
-// в переходе экран — по форме самой панели
+// The same outside a rectangle with rounded corners (center, half sides, corner radius): this is how a screen shrunk
+// in a transition is clipped — to the shape of the panel itself
 void halo_clip_rrect(float cx, float cy, float hw, float hh, float r);
-// Затемнить в k раз (0..1) всё, что уже нарисовано внутри круга (край сглажен): так гаснет целый слой — страница при
-// листании. Рисуй слой в полную яркость, потом затемняй: фон, значки и текст темнеют одним умножением на пиксель и
-// с одним порогом узора 4×4 — вместе и одинаково, без скачков оттенка (а не каждый своим цветом и в свой момент)
+// Dim by a factor k (0..1) everything already drawn inside the circle (antialiased edge): this is how a whole layer
+// fades — a page while paging. Draw the layer at full brightness, then dim it: the background, icons and text darken
+// with one multiply per pixel and one 4×4 dither threshold — together and alike, without hue jumps (rather than each
+// with its own color and at its own moment)
 void halo_fade_circle(float cx, float cy, float r, float k);
 
-// ---------- Буквы и значки (ресурсы готовит tools/halo_assets.py) ----------
-// Маска: 4 бита на пиксель (0..15), строка — (w+1)/2 байт, левый пиксель — старшие 4 бита. Буква шрифта и
-// одноцветный значок — одно и то же (значок красится при рисовании). ext — у каждой строки первый и последний
-// непустой столбец: пустое не перебираем. Пиксели доступны по адресу — поэтому маску можно плавно масштабировать.
+// ---------- Glyphs and icons (assets are made by tools/halo_assets.py) ----------
+// Mask: 4 bits per pixel (0..15), a row is (w+1)/2 bytes, the left pixel is the high 4 bits. A font glyph and a
+// one-color icon are the same thing (the icon is colored when drawn). ext — the first and last non-empty column of
+// each row: empty parts are not iterated. Pixels are addressable — so a mask can be scaled smoothly.
 struct HaloMask {
   int16_t w, h;
-  int16_t ox, oy, adv;  // для букв: сдвиг от пера (oy — от верха строки), шаг пера
+  int16_t ox, oy, adv;  // for glyphs: offset from the pen (oy — from the top of the line), pen advance
   const uint8_t *bits;
-  const uint8_t *ext;   // 2 байта на строку; первый > последнего — строка пустая
+  const uint8_t *ext;   // 2 bytes per row; first > last — the row is empty
 };
 struct HaloFont {
-  int16_t size, line, ascent;  // кегль, высота строки, от верха строки до базовой линии
+  int16_t size, line, ascent;  // point size, line height, from the top of the line to the baseline
   uint16_t count;
-  const uint32_t *codes;       // коды букв по возрастанию
+  const uint32_t *codes;       // glyph codes in ascending order
   const HaloMask *glyphs;
 };
-// Цветной значок (иконка погоды): цвет уже умножен на прозрачность («как на чёрном»), RGB565 в порядке дисплея,
-// плюс прозрачность 4 бита — чтобы рисовать поверх любого фона
+// A color icon (weather icon): the color is already multiplied by opacity ("as on black"), RGB565 in display order,
+// plus a 4-bit opacity — to draw over any background
 struct HaloImage {
   int16_t w, h;
   const uint16_t *px;
-  const uint8_t *alpha;  // как bits у маски
+  const uint8_t *alpha;  // like a mask's bits
   const uint8_t *ext;
 };
-// Ширина строки текста (UTF-8), пиксели
-const HaloMask *halo_glyph(const HaloFont &f, uint32_t code);  // буква шрифта (nullptr — нет такой)
-uint32_t halo_utf8_next(const char *&s);                       // следующая буква строки UTF-8
+// Width of a text string (UTF-8), pixels
+const HaloMask *halo_glyph(const HaloFont &f, uint32_t code);  // a font glyph (nullptr — no such glyph)
+uint32_t halo_utf8_next(const char *&s);                       // the next character of a UTF-8 string
 int halo_text_width(const HaloFont &f, const char *s, int spacing = 0);
-// Текст: (x, y) — левый верх строки; align: 0 — от x, 1 — по центру x, 2 — до x. scale ≠ 1 — с масштабом.
-// bg ≥ 0 — под текстом сплошной цвет bg (0xRRGGBB): края букв — готовыми цветами, без смешивания (в разы быстрее)
+// Text: (x, y) — top left of the line; align: 0 — from x, 1 — centered on x, 2 — up to x. scale ≠ 1 — scaled.
+// bg ≥ 0 — a solid color bg (0xRRGGBB) under the text: glyph edges in precomputed colors, no blending (several times
+// faster)
 void halo_text(const HaloFont &f, const char *s, float x, float y, uint32_t rgb, float alpha = 1, int align = 0,
                float scale = 1, int spacing = 0, int32_t bg = -1);
 void halo_mask(const HaloMask &m, float x, float y, uint32_t rgb, float alpha = 1, float scale = 1, int32_t bg = -1);
 void halo_image(const HaloImage &im, float x, float y, float alpha = 1, float scale = 1);
-// Середина букв строки по высоте — от верха строки шрифта. Центр текста по буквам, а не по строке шрифта:
-// середина букв в cy → верх строки = cy − mid·scale (так ставит текст AmoledWear: text_center)
+// The vertical middle of a string's glyphs — from the top of the font line. To center text by its glyphs rather than
+// by the font line: glyph middle at cy → line top = cy − mid·scale (this is how AmoledWear places text: text_center)
 float halo_text_mid(const HaloFont &f, const char *s);
-// Буквы и маски в масштабе 1 — с долей пикселя по высоте, а не по целым строкам. Пока лента едет вверх-вниз, иначе
-// буквы дрожат на полпикселя относительно плашек (у них края дробные). Сбрасывается перед каждым update; кому нужно —
-// ставит true в update (не «= условие»: другие экраны кадра тоже могут его ставить), действует на весь кадр
+// Glyphs and masks at scale 1 — at a fractional pixel vertically, not on whole rows. Otherwise, while a list moves up
+// and down, glyphs jitter by half a pixel against the pills (their edges are fractional). Reset before every update;
+// whoever needs it sets it to true in update (not "= condition": other screens of the frame may set it too), it
+// applies to the whole frame
 extern bool halo_subpixel;
-// Строка по дуге у края экрана (время сверху, как на Wear OS) — в маску. Делается, когда текст меняется (это
-// дорого: каждая буква с поворотом), а рисуется обычной маской — halo_mask или элемент HI_MASK. mid — середина
-// букв (halo_text_mid), rad — радиус, на котором она лежит, angle — угол середины строки (0 — 12 часов, по
-// часовой), bottom — снизу экрана (читается слева направо, буквы смотрят верхом к центру). *x, *y — где на экране
-// левый верхний угол маски. Прошлую маску m (если её сделала эта же функция) освобождает
+// A string along an arc at the screen edge (the time at the top, as on Wear OS) — into a mask. Made when the text
+// changes (it is expensive: every glyph is rotated), drawn as an ordinary mask — halo_mask or an HI_MASK item. mid —
+// the glyphs' middle (halo_text_mid), rad — the radius it lies on, angle — the angle of the string's middle (0 —
+// 12 o'clock, clockwise), bottom — at the bottom of the screen (reads left to right, glyph tops face the center).
+// *x, *y — where on screen the mask's top left corner goes. Frees the previous mask m (if this same function made it)
 bool halo_text_arc(HaloMask &m, const HaloFont &f, const char *s, float mid, float rad, float angle, bool bottom = false,
                    int spacing = 0, float *x = nullptr, float *y = nullptr);
 
-// ---------- Тач ----------
+// ---------- Touch ----------
 struct HaloTouchSample {
   int16_t x, y;
-  uint32_t t_us;  // время прерывания тача
+  uint32_t t_us;  // time of the touch interrupt
 };
-// Последние отчёты, новые первыми; 0 — пальца нет. Можно звать из любой задачи
+// The latest reports, newest first; 0 — no finger. Can be called from any task
 int halo_touch_samples(HaloTouchSample *out, int max);
 
-// ---------- Палец: касание, перетаскивание, касание-«тап», откуда начался жест ----------
-// halo_finger_update() — раз в кадр в начале update. Искусственный палец для проверки без рук (команды в порт):
-//   tap X Y | press X Y [мс] | swipe up|down|left|right [edge] | drag X0 Y0 X1 Y1 [мс]
-//   fling X Y СКОРОСТЬ [ПУТЬ] [up|down|left|right] — бросок: палец идёт ровно и отпускает на ходу (px/с)
-// edge — жест от края экрана (шторка сверху, список снизу). Палец идёт по часам анимаций: в паузе — по шагам.
+// ---------- Finger: touch, drag, tap, where the gesture started ----------
+// halo_finger_update() — once a frame at the start of update. A synthetic finger for hands-free testing (port
+// commands):
+//   tap X Y | press X Y [ms] | swipe up|down|left|right [edge] | drag X0 Y0 X1 Y1 [ms]
+//   fling X Y SPEED [DISTANCE] [up|down|left|right] — a fling: the finger moves steadily and lets go on the move (px/s)
+// edge — a gesture from the screen edge (the shade from the top, the list from the bottom). The finger follows the
+// animation clock: when paused — step by step.
 enum : uint8_t { HALO_EDGE_NONE, HALO_EDGE_TOP, HALO_EDGE_BOTTOM, HALO_EDGE_LEFT, HALO_EDGE_RIGHT };
 struct HaloFinger {
-  bool down;            // палец на экране
-  bool pressed;         // коснулся в этом кадре
-  bool released;        // отпустил в этом кадре
-  bool tap;             // отпустил быстро и почти не сдвинув
-  bool dragging;        // сдвинул дальше порога (10 px) — это жест, а не нажатие
-  bool drag_start;      // в этом кадре стал жестом: направление решено (здесь его и забирают — halo_finger_claim)
-  bool horiz;           // жест скорее по горизонтали (решается в момент начала жеста)
-  uint8_t edge;         // откуда начался: HALO_EDGE_…
-  float x, y, x0, y0;   // сейчас и где коснулся
-  float vx, vy;         // скорость, px/с (по последним 60 мс)
-  uint32_t t0;          // когда коснулся (halo_ms)
-  const void *owner;    // кто забрал жест (halo_finger_claim) — остальные его не трогают
+  bool down;            // finger on the screen
+  bool pressed;         // touched down this frame
+  bool released;        // lifted this frame
+  bool tap;             // lifted quickly and barely moved
+  bool dragging;        // moved past the threshold (10 px) — a gesture, not a press
+  bool drag_start;      // became a gesture this frame: direction decided (claim it here — halo_finger_claim)
+  bool horiz;           // the gesture is mostly horizontal (decided the moment the gesture starts)
+  uint8_t edge;         // where it started: HALO_EDGE_…
+  float x, y, x0, y0;   // now and where it touched down
+  float vx, vy;         // velocity, px/s (over the last 60 ms)
+  uint32_t t0;          // when it touched down (halo_ms)
+  const void *owner;    // who claimed the gesture (halo_finger_claim) — the others leave it alone
 };
 extern HaloFinger halo_finger;
 void halo_finger_update();
-static inline bool halo_finger_claim(const void *who) {  // забрать жест; true — он твой
+static inline bool halo_finger_claim(const void *who) {  // claim the gesture; true — it is yours
   if (!halo_finger.owner) halo_finger.owner = who;
   return halo_finger.owner == who;
 }
 
-// ---------- Пружины (точные: шаг на кадр — матрица 2×2, как в Compose для Wear OS) ----------
-// response — за сколько секунд в основном доходит до цели; damping < 1 — с перелётом, 1 — без.
-// Меняешь target — движение продолжается с текущей скоростью (анимацию можно перехватить на середине).
+// ---------- Springs (exact: the per-frame step is a 2×2 matrix, as in Compose for Wear OS) ----------
+// response — in how many seconds it mostly reaches the target; damping < 1 — with overshoot, 1 — without.
+// Change target and the motion goes on at the current velocity (an animation can be taken over midway).
 struct HaloSpring {
   float x, v, target;
 };
@@ -294,25 +305,25 @@ struct HaloSpringK {
   float m00, m01, m10, m11;
 };
 HaloSpringK halo_spring(float response, float damping);
-void halo_spring_run(HaloSpring &s, const HaloSpringK &k, float dt);  // у цели — ставит точно в цель
+void halo_spring_run(HaloSpring &s, const HaloSpringK &k, float dt);  // near the target — snaps exactly onto it
 static inline void halo_spring_set(HaloSpring &s, float v) {
   s.x = s.target = v, s.v = 0;
 }
-// Пружины Material 3 (androidx MotionScheme): положение и размер — без перелёта, expressive — с лёгким перелётом
+// Material 3 springs (androidx MotionScheme): position and size — no overshoot, expressive — a slight overshoot
 #define HALO_M3_DEFAULT 0.281f, 1.0f
 #define HALO_M3_FAST 0.168f, 1.0f
 #define HALO_M3_SLOW 0.390f, 1.0f
 #define HALO_M3X_DEFAULT 0.336f, 0.75f
 #define HALO_M3X_FAST 0.222f, 0.70f
 #define HALO_M3X_SLOW 0.444f, 0.80f
-#define HALO_M3_PAGER 0.1405f, 1.0f  // доводка страниц (Horologist, жёсткость 2000)
-// Жёсткость Compose (stiffness) → response
+#define HALO_M3_PAGER 0.1405f, 1.0f  // page snapping (Horologist, stiffness 2000)
+// Compose stiffness → response
 static inline float halo_stiff(float k) {
   return 2 * 3.14159265f / sqrtf(k);
 }
 
-// ---------- Кривые (cubic-bezier, как в CSS и Compose) ----------
-// Таблица из 65 точек считается один раз, в кадре — две соседние точки и смешивание
+// ---------- Curves (cubic-bezier, as in CSS and Compose) ----------
+// A 65-point table is computed once; per frame — two neighboring points and interpolation between them
 struct HaloEase {
   float v[65];
 };
@@ -322,159 +333,165 @@ static inline float halo_ease(const HaloEase &e, float t) {
   const int i = (int)t;
   return i >= 64 ? e.v[64] : e.v[i] + (e.v[i + 1] - e.v[i]) * (t - i);
 }
-// «Резина» за краем: сдвиг пальца за край d → видимый сдвиг (чем дальше, тем туже, как в iOS)
+// "Rubber band" past the edge: finger travel past the edge d → visible offset (the farther, the tighter, as in iOS)
 float halo_rubber(float d, float k = 0.55f);
 
-// ---------- Элементы: сами замечают, что изменились, и просят перерисовать старое и новое место ----------
-// В update поставь поля и вызови halo_item_commit; в draw — halo_item_draw. alpha = 0 — элемент скрыт.
+// ---------- Items: they notice their own changes and ask to redraw the old and the new place ----------
+// In update set the fields and call halo_item_commit; in draw — halo_item_draw. alpha = 0 — the item is hidden.
 enum : uint8_t { HI_TEXT, HI_MASK, HI_IMAGE, HI_RRECT, HI_CIRCLE, HI_RING, HI_ARC, HI_EDGE };
 struct HaloItem {
   uint8_t kind = HI_TEXT;
-  float x = 0, y = 0;            // центр; у текста x — по align (0 — левый край, 1 — центр, 2 — правый), y — середина строки
+  float x = 0, y = 0;            // center; text: x by align (0 — left edge, 1 — center, 2 — right), y — line middle
   float scale = 1, alpha = 1;
   uint32_t color = 0xFFF8EE;
-  uint32_t color2 = 0;           // кольцо: дорожка
+  uint32_t color2 = 0;           // ring: the track
   const HaloFont *font = nullptr;
-  const char *text = nullptr;    // строка скетча: изменилось содержимое — элемент заметит
+  const char *text = nullptr;    // the sketch's string: if its contents change, the item notices
   int8_t align = 1, spacing = 0;
   const HaloMask *mask = nullptr;
   const HaloImage *image = nullptr;
-  float w = 0, h = 0, r = 0, v = 0;  // плашка: w×h, углы r; круг: r; кольцо: r, w — толщина, v — доля дуги
-  float a0 = 0, a1 = 0;              // дуга (HI_ARC): r, w — толщина, от угла a0 до a1 (радианы от 12 часов)
-  // Кнопка у края (HI_EDGE, EdgeButton Wear OS): (x, y) — центр круга экрана, r — радиус, по которому идёт низ кнопки;
-  // h — высота кнопки от низа этого круга, w — ширина вверху, v — скругление верхних углов; бока — по изгибу экрана с
-  // отступом 20 px (эллипс), низ — плавной дугой, стык верха с боками скруглён на 24 px. Масштаб — от центра круга
-  // Элемент лежит на чёрном (или на элементе, который сам на чёрном гаснет так же): прозрачность рисуется
-  // тусклым цветом, а не смешиванием — на чёрном это одно и то же, но в 5 раз дешевле (42 такта на пиксель → 7)
+  float w = 0, h = 0, r = 0, v = 0;  // pill: w×h, corners r; circle: r; ring: r, w — thickness, v — arc fraction
+  float a0 = 0, a1 = 0;              // arc (HI_ARC): r, w — thickness, from angle a0 to a1 (radians from 12 o'clock)
+  // Edge button (HI_EDGE, Wear OS EdgeButton): (x, y) — the center of the screen circle, r — the radius the button's
+  // bottom follows; h — the button's height from the bottom of that circle, w — the width at the top, v — the top
+  // corners' rounding; the sides follow the screen's curve inset by 20 px (an ellipse), the bottom is a smooth arc,
+  // the joint of the top and the sides is rounded by 24 px. Scale — from the circle's center
+  // The item lies on black (or on an item that itself fades the same way on black): opacity is drawn as a dimmer
+  // color, not by blending — on black it is the same thing, but 5 times cheaper (42 cycles per pixel → 7)
   bool on_black = false;
-  // Текст или маска целиком лежит на этом элементе — сплошной плашке или круге с on_black (или на чёрном экране:
-  // &halo_black): края букв — 16 готовыми цветами поверх его цвета, без смешивания на пиксель (текст в разы дешевле)
+  // The text or mask lies entirely on this item — a solid pill or a circle with on_black (or on the black screen:
+  // &halo_black): glyph edges in 16 precomputed colors over its color, no blending per pixel (text is several
+  // times cheaper)
   const HaloItem *on = nullptr;
-  // служебное
+  // internal
   float b[4] = {0, 0, -1, -1};
   uint32_t hash = 0;
   bool shown = false;
 };
 void halo_item_commit(HaloItem &it);
 void halo_item_draw(const HaloItem &it);
-extern const HaloItem halo_black;  // «чёрный экран» для HaloItem.on
+extern const HaloItem halo_black;  // "the black screen" for HaloItem.on
 
-// ---------- Страницы вбок с точками внизу (как в галерее WearKit) ----------
+// ---------- Pages sideways with dots at the bottom (as in the WearKit gallery) ----------
 struct HaloPager {
   int count = 1, page = 0;
-  HaloSpring off = {0, 0, 0};  // смещение в страницах: 0 — первая
+  HaloSpring off = {0, 0, 0};  // offset in pages: 0 — the first
   bool drag = false;
   HaloItem dots[8];
 };
 void halo_pager_begin(HaloPager &p, int count);
-void halo_pager_update(HaloPager &p, float dt, bool enabled = true);  // палец (горизонтальный жест) + пружина
-static inline float halo_pager_x(const HaloPager &p, int i) {  // сдвиг страницы i по x
+void halo_pager_update(HaloPager &p, float dt, bool enabled = true);  // finger (horizontal gesture) + spring
+static inline float halo_pager_x(const HaloPager &p, int i) {  // x offset of page i
   return (i - p.off.x) * HALO_W;
 }
 static inline bool halo_pager_visible(const HaloPager &p, int i) {
   return fabsf(i - p.off.x) < 0.999f;
 }
 void halo_pager_go(HaloPager &p, int page);
-void halo_pager_draw(const HaloPager &p);  // точки
+void halo_pager_draw(const HaloPager &p);  // the dots
 
-// ---------- Лента карточек Wear OS (TransformingLazyColumn) — как в AmoledWear (projects/WearKit) ----------
-// Палец листает ленту один к одному, отпустил — инерция; за краями — «резина» и пружина обратно. Раскладка — от
-// «якоря» (элемента у середины экрана): он идёт ровно за пальцем, остальные пристраиваются к нему уже уменьшенными —
-// у краёв круга карточки уменьшаются до 0,6 и бледнеют. Пример — projects/HaloWatch.
-//   halo_list_init(menu, heights, n, 64, 300, true);   // при запуске: высоты, верх в покое, низ последнего
-//   в update: halo_list_update(menu, dt);  for (i…) if (halo_list_item_visible(menu, i)) — menu.fx[i]: где и как
+// ---------- Wear OS card list (TransformingLazyColumn) — as in AmoledWear (projects/WearKit) ----------
+// The finger scrolls the list one to one, let go — inertia; past the ends — "rubber band" and a spring back. The
+// layout goes from the "anchor" (the item near the middle of the screen): it follows the finger exactly, the others
+// line up against it already shrunk — near the top and bottom edges of the screen the cards shrink to 0.6 and fade.
+// Example — projects/HaloWatch.
+//   halo_list_init(menu, heights, n, 64, 300, true);   // at startup: heights, top at rest, bottom of the last
+//   in update: halo_list_update(menu, dt);  for (i…) if (halo_list_item_visible(menu, i)) — menu.fx[i]: where and how
 #define HALO_LIST_MAX 24
 struct HaloListFx {
-  float top, s, a_bg, a_c;  // верх на экране, масштаб, прозрачность фона и содержимого
+  float top, s, a_bg, a_c;  // top on screen, scale, opacity of the background and of the content
 };
 struct HaloList {
   int n;
   float h[HALO_LIST_MAX], cum[HALO_LIST_MAX], total;
-  float top, bottom;  // верх первого элемента в покое; низ последнего — не выше bottom
-  float gap, edge;    // промежуток (8 px) и масштаб у края (0,6)
-  bool header;        // элемент 0 — заголовок: не уменьшается, бледнеет только у нижнего края
-  float scroll;       // верх первого элемента (до раскладки)
-  float fling_v;      // px/с
+  float top, bottom;  // top of the first item at rest; the bottom of the last — no higher than bottom
+  float gap, edge;    // gap (8 px) and scale at the edge (0.6)
+  bool header;        // item 0 is a header: it doesn't shrink, it fades only at the bottom edge
+  float scroll;       // top of the first item (before layout)
+  float fling_v;      // px/s
   bool flinging, back_on, moving;
-  HaloSpring back;    // к краю: подкатиться, отскочить или вернуться из-за края
-  HaloSpringK back_k; // её жёсткость — своя на каждый раз (зависит от скорости)
+  HaloSpring back;    // to the edge: roll up to it, bounce off it or come back from past it
+  HaloSpringK back_k; // its stiffness — its own each time (depends on the speed)
   float g_start, g_ref, last;
   HaloListFx fx[HALO_LIST_MAX];
 };
 void halo_list_init(HaloList &l, const float *heights, int n, float top, float bottom, bool header = false);
-void halo_list_reset(HaloList &l);  // в начало и на месте (без инерции и доводки), раскладка — сразу
-// В update после halo_finger_update. take_touch — можно ли ленте забирать вертикальный жест
+void halo_list_reset(HaloList &l);  // to the start and at rest (no inertia or snapping), layout — at once
+// In update after halo_finger_update. take_touch — whether the list may claim a vertical gesture
 void halo_list_update(HaloList &l, float dt, bool take_touch = true);
 static inline float halo_list_min(const HaloList &l) {
   return l.bottom - l.total;
 }
-float halo_list_progress(const HaloList &l);  // где лента: 0 — в начале, 1 — в конце (индикатор прокрутки)
-float halo_list_visible(const HaloList &l);   // какая доля ленты видна
+float halo_list_progress(const HaloList &l);  // where the list is: 0 — at the start, 1 — at the end (scroll indicator)
+float halo_list_visible(const HaloList &l);   // what fraction of the list is visible
 static inline bool halo_list_item_visible(const HaloList &l, int i) {
   return l.h[i] > 0.5f && l.fx[i].a_bg > 0.004f && l.fx[i].top < HALO_H && l.fx[i].top + l.h[i] * l.fx[i].s > 0;
 }
-int halo_list_hit(const HaloList &l, float y);  // какой элемент под точкой экрана y (−1 — никакой)
+int halo_list_hit(const HaloList &l, float y);  // which item is under screen point y (−1 — none)
 
-// ---------- Текст, буквы которого сменяются прокруткой (цифры часов, дата, температура) ----------
-// Сменилась буква — старая уезжает вверх и гаснет, новая поднимается снизу и проявляется (пружина с лёгким перелётом),
-// несколько сменившихся — каскадом справа налево (как в механическом счётчике). Буквы разной ширины: соседи
-// переезжают на новые места пружиной, ширина строки (для плашки под текстом) — тоже. Каждая буква — свой элемент:
-// на шину уходят только меняющиеся. Пример — циферблат projects/HaloWatch (face.h).
-//   halo_roll_init(clock, f_time, "0123456789");   при запуске (середина букв — по этой строке)
-//   halo_roll_set(clock, "09:42");                 сменилось — анимация (animate = false — сразу)
-//   в update: halo_roll_update(clock, dt);  halo_roll_layout(clock, 233, 219, 0xFFFFFF, 1, &halo_black, v);
-//   в draw: halo_roll_draw(clock);
+// ---------- Text whose characters change by rolling (clock digits, date, temperature) ----------
+// When a character changes, the old one slides up and fades out, the new one rises from below and fades in (a spring
+// with a slight overshoot); several changed ones go in a cascade right to left (as in a mechanical counter).
+// Characters differ in width: the neighbors move to their new places on a spring, and so does the string width (for a
+// pill under the text). Each character is its own item: only the changing ones go to the bus. Example — the
+// projects/HaloWatch watch face (face.h).
+//   halo_roll_init(clock, f_time, "0123456789");   at startup (the glyph middle — from this string)
+//   halo_roll_set(clock, "09:42");                 changed — animation (animate = false — at once)
+//   in update: halo_roll_update(clock, dt);  halo_roll_layout(clock, HALO_CX, HALO_CY, 0xFFFFFF, 1, &halo_black, v);
+//   in draw: halo_roll_draw(clock);
 #define HALO_ROLL_MAX 16
 struct HaloView;
 struct HaloRollCell {
-  uint32_t code, old;  // буква сейчас и та, что уходит (0 — нет)
-  HaloSpring x;        // левый край буквы от точки привязки, px
-  HaloSpring t;        // смена: 0 → 1
-  float wait;          // сколько ещё ждать до начала смены (каскад), с
+  uint32_t code, old;  // the character now and the one leaving (0 — none)
+  HaloSpring x;        // the character's left edge from the anchor point, px
+  HaloSpring t;        // the change: 0 → 1
+  float wait;          // how long to wait until the change starts (cascade), s
   HaloItem in, out;
 };
 struct HaloRoll {
   const HaloFont *font = nullptr;
-  int8_t align = 1, spacing = 0;  // 0 — от x, 1 — по центру, 2 — до x
-  float mid = 0;                  // середина букв от верха строки (halo_text_mid)
-  float rise = 0;                 // на сколько px уезжают буквы (0 — на 0,4 высоты цифры)
-  float stagger = 0.07f;          // задержка между буквами каскада, с (весь каскад — не дольше 0,3 с)
-  // Табличные цифры (ставить до halo_roll_init): у каждой цифры ячейка одной ширины (самой широкой цифры шрифта), буква —
-  // по середине своей ячейки (и не-цифры — по середине своей). «11:11» и «08:58» тогда одной ширины, ничего не
-  // сдвигается при смене цифр, а у «ЧЧ:ММ» по центру двоеточие стоит ровно в точке привязки
+  int8_t align = 1, spacing = 0;  // 0 — from x, 1 — centered, 2 — up to x
+  float mid = 0;                  // the glyph middle from the top of the line (halo_text_mid)
+  float rise = 0;                 // how many px the characters travel (0 — 0.4 of the digit height)
+  float stagger = 0.07f;          // delay between cascade characters, s (the whole cascade — no longer than 0.3 s)
+  // Tabular digits (set before halo_roll_init): every digit gets a cell of the same width (the font's widest digit),
+  // the glyph centered in its cell (and non-digits centered in their own). "11:11" and "08:58" are then the same
+  // width, nothing shifts when digits change, and in a centered "HH:MM" the colon stands exactly at the anchor point
   bool tabular = false;
-  float cell = 0;                 // ширина ячейки цифры (считает halo_roll_init)
+  float cell = 0;                 // digit cell width (computed by halo_roll_init)
   int n = 0;
-  HaloSpring w;                   // ширина строки (едет вместе с буквами)
+  HaloSpring w;                   // string width (moves along with the characters)
   HaloRollCell c[HALO_ROLL_MAX];
 };
 void halo_roll_init(HaloRoll &r, const HaloFont &f, const char *mid_ref, int align = 1, int spacing = 0);
 void halo_roll_set(HaloRoll &r, const char *s, bool animate = true);
 void halo_roll_update(HaloRoll &r, float dt);
-// (x, y): x — по align, y — середина букв. on — на чём лежит текст: &halo_black или сплошная плашка с on_black
-// (тогда буква гаснет к цвету плашки, а не к чёрному). Через вид экрана v — как halo_view_commit
+// (x, y): x — by align, y — the glyph middle. on — what the text lies on: &halo_black or a solid pill with on_black
+// (then a character fades to the pill's color rather than to black). Through the screen view v — like halo_view_commit
 void halo_roll_layout(HaloRoll &r, float x, float y, uint32_t color, float alpha, const HaloItem *on, const HaloView &v);
 void halo_roll_draw(const HaloRoll &r);
-static inline float halo_roll_width(const HaloRoll &r) {  // ширина строки сейчас (в анимации — промежуточная)
+static inline float halo_roll_width(const HaloRoll &r) {  // string width now (mid-animation — an in-between one)
   return r.w.x;
 }
-bool halo_roll_busy(const HaloRoll &r);  // идёт смена или переезд
-// Что нарисует строка, когда смена закончится: «краска» от x0 до x1 относительно точки привязки (x в halo_roll_layout);
-// false — пусто. Чтобы ставить соседей по настоящей ширине цифр, а не по месту из макета. from, to — только буквы с
-// этими номерами (например, цифры без знака градуса)
+bool halo_roll_busy(const HaloRoll &r);  // a change or a move is in progress
+// What the string will draw once the change is over: the "ink" from x0 to x1 relative to the anchor point (x in
+// halo_roll_layout); false — empty. To place neighbors by the real width of the digits rather than by their place in
+// the mockup. from, to — only the characters with these indices (e.g. the digits without the degree sign)
 bool halo_roll_ink(const HaloRoll &r, float &x0, float &x1, int from = 0, int to = HALO_ROLL_MAX);
 
-// ---------- Навигация (Wear OS 6): главный экран и экран, открытый поверх него ----------
-// Открыть — переход Android 16 (новый въезжает справа и вырастает с 0,8, главный уменьшается до 0,85, уходит влево
-// и гаснет до 0,6); назад — свайп от левого края за пальцем (и команда back). Числа — как в AmoledWear (wear_nav.cpp,
-// docs/wear-motion.md). Снимков экрана нет: оба экрана рисуются вживую — каждый ставит свои элементы через «вид»
-// (сдвиг, масштаб от середины, яркость), и переход начинается в том же кадре.
-//   static void menu_layout(const HaloView &v) { title.x = 233, title.y = 100; …; halo_view_commit(title, v); }
-//   halo_nav_begin({nullptr, menu_update, menu_layout, menu_draw});   в update: halo_nav_update(dt);  в draw: halo_nav_draw();
-//   в menu_update: if (нажали пункт) halo_nav_open({detail_enter, detail_update, detail_layout, detail_draw});
+// ---------- Navigation (Wear OS 6): the main screen and a screen opened over it ----------
+// Open — the Android 16 transition (the new one slides in from the right and grows from 0.8, the main one shrinks to
+// 0.85, moves left and dims to 0.6); back — a swipe from the left edge, following the finger (and the back command).
+// The numbers are as in AmoledWear (wear_nav.cpp, docs/wear-motion.md). There are no screen snapshots: both screens
+// are drawn live — each places its items through a "view" (offset, scale from the middle, brightness), and the
+// transition starts in the same frame.
+//   static void menu_layout(const HaloView &v) { title.x = HALO_CX, title.y = 100; …; halo_view_commit(title, v); }
+//   halo_nav_begin({nullptr, menu_update, menu_layout, menu_draw});
+//   in update: halo_nav_update(dt);  in draw: halo_nav_draw();
+//   in menu_update: if (an entry was pressed) halo_nav_open({detail_enter, detail_update, detail_layout, detail_draw});
 struct HaloView {
-  float x = 0, y = 0, s = 1, a = 1;  // сдвиг, масштаб от середины экрана, яркость (0 — экран не виден)
-  bool over = false;                 // экран поверх другого: при a < 1 — смешиванием (под ним не чёрный)
+  float x = 0, y = 0, s = 1, a = 1;  // offset, scale from the middle of the screen, brightness (0 — screen not visible)
+  bool over = false;                 // a screen over another: at a < 1 — by blending (it is not black underneath)
 };
 static inline float halo_view_x(const HaloView &v, float x) {
   return HALO_W / 2.0f + v.x + (x - HALO_W / 2.0f) * v.s;
@@ -482,72 +499,74 @@ static inline float halo_view_x(const HaloView &v, float x) {
 static inline float halo_view_y(const HaloView &v, float y) {
   return HALO_H / 2.0f + v.y + (y - HALO_H / 2.0f) * v.s;
 }
-// Элемент, поставленный как на экране в покое, — через вид экрана, и halo_item_commit. Вид меняет поля самого
-// элемента: x, y, scale, alpha (и on_black, on) ставь заново в КАЖДОМ кадре, даже если они постоянные (scale = 1),
-// иначе масштаб переходов накопится
+// An item placed as on the screen at rest — through the screen view, then halo_item_commit. The view changes the
+// item's own fields: set x, y, scale, alpha (and on_black, on) again EVERY frame, even if they are constant
+// (scale = 1), or the transitions' scale will accumulate
 void halo_view_commit(HaloItem &it, const HaloView &v);
 struct HaloScreen {
-  void (*enter)();                    // открыли (палец этого кадра — не ему)
-  void (*update)(float dt);           // палец и пружины — только пока экран на месте (в переходе он замирает)
-  void (*layout)(const HaloView &v);  // в каждом кадре: поставить свои элементы через вид (a = 0 — спрятать)
-  void (*draw)();                     // halo_item_draw своих элементов
-  // Экран сам закрывает свой круг непрозрачным фоном (как страницы в HaloWatch): чёрный круг под ним, пока он
-  // проявляется, не нужен — полупрозрачный фон экрана и так притушит главный под собой
+  void (*enter)();                    // opened (this frame's finger is not for it)
+  void (*update)(float dt);           // finger and springs — only while the screen is in place (frozen in a transition)
+  void (*layout)(const HaloView &v);  // every frame: place its items through the view (a = 0 — hide)
+  void (*draw)();                     // halo_item_draw of its items
+  // The screen covers its whole area with an opaque background itself (as the pages in HaloWatch do): the black panel
+  // under it while it fades in is not needed — the screen's translucent background dims the main one beneath anyway
   bool opaque;
-  // Жест с этого экрана (главного или открытого на нём) на циферблат (halo_nav_face) — под то, как экран движется:
-  // HALO_HOME_*; 0 — свайп вниз от верхнего края
+  // The gesture from this screen (the main one or one opened on it) to the watch face (halo_nav_face) — to match how
+  // the screen moves: HALO_HOME_*; 0 — a swipe down from the top edge
   uint8_t home;
 };
 enum : uint8_t {
-  HALO_HOME_DOWN = 1,  // свайп вниз от верхнего края: всё уходит вниз (списки — как у ленты галереи)
-  HALO_HOME_UP = 2,    // свайп вверх от нижнего края: всё уходит вверх, точки страниц тянутся (листалки — как погода)
-  HALO_HOME_BOTH = 3,  // оба; у списка — только от самого края (сверху 90 px, снизу 70), остальное — прокрутка
+  HALO_HOME_DOWN = 1,  // swipe down from the top edge: everything moves down (lists — like the gallery's list)
+  HALO_HOME_UP = 2,    // swipe up from the bottom edge: all moves up, the page dots stretch (pagers — like weather)
+  HALO_HOME_BOTH = 3,  // both; on a list — only from the very edge (top 90 px, bottom 70), the rest scrolls
 };
 void halo_nav_begin(const HaloScreen &home);
-// Циферблат под всем: запуск — с него; переходы между ним и главным — Fade за пальцем. Свайп вверх по циферблату —
-// к главному; с главного и с открытого на нём экрана — его жест (HaloScreen::home: вниз от верхнего края, начат выше
-// zone px, или вверх от нижнего, начат ниже H − 70, или оба). Пришли на циферблат — открытый
-// экран закрывается, а у главного зовётся enter: в следующий раз он открывается с начала (назад жестом слева главный,
-// наоборот, остаётся, где был). Команда face — на циферблат, face off — на главный
+// The watch face is under everything: startup is on it; transitions between it and the main screen — Fade following
+// the finger. A swipe up on the face — to the main screen; from the main one and a screen opened on it — its gesture
+// (HaloScreen::home: down from the top edge, started above zone px, or up from the bottom one, started below H − 70,
+// or both). On arriving at the face the opened screen is closed, and the main one's enter is called: next time it
+// opens from the start (going back with the left gesture, by contrast, the main one stays where it was). The face
+// command — to the face, face off — to the main screen
 void halo_nav_face(const HaloScreen &face, float zone = 90);
-bool halo_nav_on_face();  // виден циферблат (и не едет)
-void halo_nav_to_face(bool face);  // на циферблат / на главный экран (как команды face, face off; с главного или открытого на нём)
-// Экран прямо поверх циферблата (нажали на его элемент — плашку погоды): переход fx из элемента с центром (x, y) и
-// размером w×h. Назад — свайп вверх от нижнего края (начат ниже H − 70): переход идёт за пальцем, отпустили на трети
-// пути или бросок вверх — закрыть, иначе обратно (и команда back). Галерея в это время не выезжает
+bool halo_nav_on_face();  // the face is visible (and not moving)
+void halo_nav_to_face(bool face);  // to the face / the main screen (commands face, face off; from main or one on it)
+// A screen right over the watch face (one of its items was pressed — the weather pill): transition fx from the item
+// centered at (x, y) of size w×h. Back — a swipe up from the bottom edge (started below H − 70): the transition follows
+// the finger; let go a third of the way or flung up — close, otherwise back (and the back command). The gallery does
+// not slide in meanwhile
 enum : uint8_t {
-  HALO_FX_ZOOM,   // экран вырастает из элемента, циферблат «наезжает» на элемент и гаснет (как приложение из значка)
-  HALO_FX_FADE,   // Material fade through: циферблат гаснет, потом экран проявляется, вырастая с 0,92 — дешевле всех
-  HALO_FX_SLIDE,  // всё едет вверх: экран снизу, циферблат вверх; назад — экран уходит вверх, циферблат снизу
+  HALO_FX_ZOOM,   // the screen grows out of the item, the face "zooms into" it and fades (like an app from its icon)
+  HALO_FX_FADE,   // Material fade through: face fades out, then the screen fades in, growing from 0.92 — the cheapest
+  HALO_FX_SLIDE,  // all moves up: the screen from below, the face up; back — the screen goes up, the face from below
   HALO_FX_COUNT
 };
 extern const char *const HALO_FX_NAME[HALO_FX_COUNT];
 void halo_nav_face_open(const HaloScreen &screen, uint8_t fx, float x, float y, float w, float h);
-float halo_nav_pull();  // жест назад снизу (и на циферблат снизу): на сколько px тянут (после — пружиной к 0); 0 — не тянут
-// С главного или с открытого на нём (стопка до 4 уровней); главный ещё доезжал к месту — сразу на место.
-// Назад (жест слева, halo_nav_back) — на уровень ниже
+float halo_nav_pull();  // the back (and to-face) gesture from below: px pulled (then springs to 0); 0 — not pulled
+// From the main screen or one opened on it (a stack of up to 4 levels); if the main one was still settling into place —
+// straight into place. Back (the left gesture, halo_nav_back) — one level down
 void halo_nav_open(const HaloScreen &screen);
 void halo_nav_back();
-void halo_nav_back_zone(float x);  // свайп назад — если начат левее x (по умолчанию 60 px = 30 dp, как в Android 16)
-void halo_nav_update(float dt);    // в update после halo_finger_update
-void halo_nav_draw();              // в draw
-bool halo_nav_at_home();  // главный на месте (с циферблатом — и пока доезжает, отпущенный): можно открыть экран
+void halo_nav_back_zone(float x);  // back swipe — if started left of x (default 60 px = 30 dp, as in Android 16)
+void halo_nav_update(float dt);    // in update after halo_finger_update
+void halo_nav_draw();              // in draw
+bool halo_nav_at_home();  // the main one is in place (with a face — also while settling, released): a screen can open
 
-// ---------- Время анимаций (виртуальное в паузе и по шагам) ----------
-// Идёт вместе с кадрами: в update это момент, когда экран покажет готовящийся кадр (начало его прохода), а dt — шаг
-// между такими моментами (кратен 1/60 с). Всё, что меряет время жестов и анимаций, — отсюда: тогда pause/step
-// показывают любой момент точно. Команды: pause, step N, resume, clock fixed|real
+// ---------- Animation time (virtual when paused and stepping) ----------
+// Runs with the frames: in update it is the moment the screen will show the frame being prepared (the start of its
+// scan), and dt is the step between such moments (a multiple of 1/60 s). Everything that times gestures and animations
+// takes it from here: then pause/step show any moment exactly. Commands: pause, step N, resume, clock fixed|real
 uint32_t halo_us();
 uint32_t halo_ms();
 
-// ---------- Команды, журнал ----------
+// ---------- Commands, log ----------
 void halo_command(const char *name, void (*fn)(const char *args));
-extern volatile bool halo_quiet;  // идёт выдача данных в порт — журнал молчит
+extern volatile bool halo_quiet;  // data is being streamed to the port — the log stays quiet
 void halo_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(...) halo_logf(__VA_ARGS__)
-void halo_serial_binary(bool on);  // своя выдача данных: журнал молчит, порт ждёт читателя
+void halo_serial_binary(bool on);  // own data output: the log stays quiet, the port waits for a reader
 
-// ---------- Приборы: трасса (формат — как у AmoledBoard, читает tools/trace.py) ----------
+// ---------- Instruments: trace (format as in AmoledBoard, read by tools/trace.py) ----------
 enum : uint8_t {
   TR_TE = 1, TR_SCAN, TR_DMA, TR_WIN, TR_BLIT_WAIT, TR_TOUCH, TR_TOUCH_READ, TR_LVGL, TR_LVGL_FLUSH, TR_CMD,
   TR_HEAP = 12, TR_HEAP_BLOCK, TR_PSRAM, TR_LOAD0, TR_LOAD1, TR_TEMP,
@@ -556,9 +575,9 @@ enum : uint8_t {
 };
 extern volatile bool halo_trace_on;
 void halo_trace_put(uint8_t ev, uint32_t t, uint16_t a, uint16_t b);
-// Всегда встраиваются: их зовут и прерывания вывода (из IRAM). Отдельная копия, которую компилятор кладёт во флеш,
-// роняла плату, когда прерывание приходило во время записи во флеш с другого ядра (Wi-Fi, настройки): «Cache disabled
-// but cached memory region accessed» — при включённой трассе
+// Always inlined: GPIO interrupts call them too (from IRAM). A separate copy, which the compiler puts in flash,
+// crashed the board when an interrupt came during a flash write from the other core (Wi-Fi, settings): "Cache
+// disabled but cached memory region accessed" — with the trace on
 #define HALO_INLINE static inline __attribute__((always_inline))
 HALO_INLINE uint32_t trace_now() {
   return (uint32_t)esp_timer_get_time();
@@ -577,9 +596,9 @@ HALO_INLINE void trace_count(uint8_t ev, uint16_t v) {
 void halo_trace_name(uint8_t ev, const char *name, char kind);
 void halo_trace_pump();
 
-// ---------- Быстрые замены медленного на ESP32-S3 ----------
+// ---------- Fast replacements for what is slow on the ESP32-S3 ----------
 #define HALO_PI 3.14159265f
-static inline float halo_sqrt(float x) {  // 1/√x трюком с битами + 2 шага Ньютона: ~20 тактов вместо ~300
+static inline float halo_sqrt(float x) {  // 1/√x by the bit trick + 2 Newton steps: ~20 cycles instead of ~300
   if (x <= 0) return 0;
   union {
     float f;

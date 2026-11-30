@@ -1,14 +1,15 @@
-// Ядро Halo: журнал, команды из порта, трасса событий (бортовой самописец), команда sys, отправка картинок.
-// Трасса и выдача данных — в тех же форматах, что у AmoledBoard: их читают tools/trace.py, record.py, screenshot.py.
+// The Halo core: the log, commands from the serial port, the event trace (an onboard flight recorder), the sys
+// command, sending pictures out.
+// The trace and data output use the same formats as AmoledBoard: tools/trace.py, record.py, screenshot.py read them.
 //
-// Устройство трассы:
-//   * у каждого ядра свой маленький буфер во внутренней памяти (256 событий). Пишут в него задачи и прерывания
-//     этого ядра: на время записи прерывания своего ядра выключены (несколько тактов), поэтому без блокировок.
-//     Внутренняя память — потому что прерывания (TE, DMA) работают и тогда, когда кэш выключен (запись во флеш),
-//     а PSRAM без кэша не читается;
-//   * halo_trace_pump() переносит новые события в большой кольцевой буфер в PSRAM (64 тыс. событий, ~10 с):
-//     движок — раз в кадр, halo_loop — каждый проход;
-//   * trace dump выдаёт большой буфер в порт: заголовок с именами событий и команд, события, контрольная сумма.
+// How the trace works:
+//   * each core has its own small buffer in internal memory (256 events). The tasks and interrupts of that core write
+//     to it: while writing, the interrupts of its own core are off (a few cycles), so there are no locks.
+//     Internal memory — because interrupts (TE, DMA) run even while the cache is off (a flash write), and PSRAM
+//     cannot be read without the cache;
+//   * halo_trace_pump() moves the new events into a large ring buffer in PSRAM (64K events, ~10 s):
+//     the engine — once a frame, halo_loop — on every pass;
+//   * trace dump sends the large buffer to the port: a header with the event and command names, the events, a checksum.
 #include "halo_internal.h"
 
 #include <esp_log.h>
@@ -18,11 +19,11 @@
 
 volatile bool halo_quiet = false;
 
-// ---------- Шаги запуска и безопасный режим ----------
-// Шаг запуска пишется в память RTC, которая переживает перезагрузку (но не выключение). Плата упала два раза
-// подряд — запускаемся без экрана и тача: порт жив, журнал говорит, на каком шаге было падение, прошивка
-// заливается обычным способом. Иначе цикл «упала — перезагрузилась» за минуту вешает USB так, что плату
-// спасает только выключение кнопкой.
+// ---------- Boot stages and safe mode ----------
+// The boot stage is written to RTC memory, which survives a reboot (but not a power-off). If the board crashed twice
+// in a row, it starts without the screen and touch: the port is alive, the log says at which stage the crash was, and
+// firmware is flashed the usual way. Otherwise a "crash — reboot" loop hangs USB within a minute so badly that only
+// switching the board off with the button saves it.
 #define RTC_MAGIC 0x48414C4Fu  // "HALO"
 RTC_NOINIT_ATTR static uint32_t rtc_magic, rtc_stage, rtc_crashes;
 static const char *const STAGES[] = {"core", "display bus", "display panel", "display dma", "touch", "tasks",
@@ -30,8 +31,8 @@ static const char *const STAGES[] = {"core", "display bus", "display panel", "di
 static uint32_t boot_ms;
 static bool safe;
 
-// Пока идёт запуск, задачу setup() сторожит сторожевой таймер ESP-IDF (5 с): шаг завис — плата падает с
-// разбором (бэктрейс в порт) и перезагружается, а шаг остаётся в памяти RTC
+// While booting, the setup() task is guarded by the ESP-IDF watchdog (5 s): if a stage hangs, the board crashes with
+// a report (a backtrace to the port) and reboots, and the stage stays in RTC memory
 static bool watched;
 
 void hc_stage(int s) {
@@ -39,7 +40,7 @@ void hc_stage(int s) {
   if (watched) esp_task_wdt_reset();
 }
 
-void hc_boot_done() {  // запуск кончился (или не удался): дальше setup() не сторожим
+void hc_boot_done() {  // booting is over (or has failed): setup() is no longer guarded
   if (watched) esp_task_wdt_delete(nullptr), watched = false;
 }
 
@@ -47,9 +48,9 @@ bool hc_safe_mode() {
   return safe;
 }
 
-// ---------- Порт ----------
-// Если USB подключён, но порт никто не читает, запись ждёт до 2 с на строку — поэтому пишем без ожидания (лишнее
-// отбрасывается, журнал хранит всё), а ждём только при выдаче данных, когда нас точно читают
+// ---------- Port ----------
+// If USB is connected but nobody reads the port, a write waits up to 2 s per line — so we write without waiting (the
+// excess is dropped, the log keeps everything) and wait only when sending data out, when we are surely being read
 static void serial_wait(bool wait) {
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(wait ? 100 : 0);
@@ -69,7 +70,7 @@ void halo_serial_binary(bool on) {
   halo_quiet = false;
 }
 
-// ---------- Журнал: печать в порт и последние 8 КБ строк в PSRAM (команда log) ----------
+// ---------- Log: printing to the port and the last 8 KB of lines in PSRAM (the log command) ----------
 #define LOG_SIZE 8192
 static char *log_ring;
 static size_t log_pos;
@@ -120,7 +121,7 @@ static void print_log(const char *) {
   free(copy);
 }
 
-// ---------- Картинка в порт (для shot): формат tools/screenshot.py ----------
+// ---------- A picture to the port (for shot): the tools/screenshot.py format ----------
 void hc_send_image(const uint16_t *px, int w, int h) {
   uint32_t sum = 0;
   for (size_t i = 0; i < (size_t)w * h; i++) sum += px[i];
@@ -135,7 +136,7 @@ void hc_send_image(const uint16_t *px, int w, int h) {
   halo_serial_binary(false);
 }
 
-// ---------- Команды ----------
+// ---------- Commands ----------
 struct Command {
   const char *name;
   void (*fn)(const char *args);
@@ -169,7 +170,7 @@ static void run_command(char *line) {
       trace_span(TR_CMD, t0, i);
       return;
     }
-  Serial.printf("unknown command: %s (help — список)\n", line);
+  Serial.printf("unknown command: %s (help — the list)\n", line);
 }
 
 static void hc_trace_tick();
@@ -189,7 +190,7 @@ void hc_loop() {
     run_command(line);
   }
   hc_trace_tick();
-  if (!safe && rtc_stage != 7 && millis() - boot_ms > 5000) rtc_stage = 7, rtc_crashes = 0;  // 5 с без падений
+  if (!safe && rtc_stage != 7 && millis() - boot_ms > 5000) rtc_stage = 7, rtc_crashes = 0;  // 5 s without crashes
 }
 
 void hc_begin(const char *name) {
@@ -205,10 +206,10 @@ void hc_begin(const char *name) {
   if (rtc_magic != RTC_MAGIC) rtc_magic = RTC_MAGIC, rtc_crashes = 0, rtc_stage = 0;
   const uint32_t last = rtc_stage < sizeof(STAGES) / sizeof(*STAGES) ? rtc_stage : 0;
   rtc_crashes = crashed ? rtc_crashes + 1 : 0;
-  if (crashed) LOG("boot: after a crash (%s) at stage «%s», %lu in a row\n", reset_name(why), STAGES[last],
+  if (crashed) LOG("boot: after a crash (%s) at stage \"%s\", %lu in a row\n", reset_name(why), STAGES[last],
                    (unsigned long)rtc_crashes);
   else if (rtc_stage != 7 && why != ESP_RST_POWERON)
-    LOG("boot: previous run stopped at stage «%s» (reset: %s)\n", STAGES[last], reset_name(why));
+    LOG("boot: previous run stopped at stage \"%s\" (reset: %s)\n", STAGES[last], reset_name(why));
   safe = rtc_crashes >= 2;
   if (safe) LOG("boot: SAFE MODE — no display, touch or frames; flash a fixed firmware (log — this message)\n");
   boot_ms = millis();
@@ -223,16 +224,16 @@ void hc_begin(const char *name) {
   hc_trace_setup();
 }
 
-// ---------- Трасса ----------
+// ---------- Trace ----------
 volatile bool halo_trace_on = false;
 
 struct TraceRec {
-  uint32_t t;  // мкс (esp_timer)
-  uint16_t a;  // длительность, мкс (отрезок) или значение
-  uint16_t m;  // вид (6 бит) | ядро << 6 | b << 7 (b — 9 бит)
+  uint32_t t;  // us (esp_timer)
+  uint16_t a;  // duration, us (a span) or a value
+  uint16_t m;  // kind (6 bits) | core << 6 | b << 7 (b — 9 bits)
 };
 
-#define HOT_N 256  // степень двойки
+#define HOT_N 256  // a power of two
 #define ARCH_N 65536
 struct HotRing {
   volatile uint32_t head, tail, dropped;
@@ -240,14 +241,14 @@ struct HotRing {
 };
 static DRAM_ATTR HotRing hot[2];
 static TraceRec *arch;  // PSRAM
-static uint32_t arch_n;  // сколько всего перенесено (индекс — arch_n % ARCH_N)
+static uint32_t arch_n;  // how many have been moved in all (the index is arch_n % ARCH_N)
 static volatile uint8_t pump_lock;
 
 static const char *tr_names[64];
 static char tr_kinds[64];
 
 void IRAM_ATTR halo_trace_put(uint8_t ev, uint32_t t, uint16_t a, uint16_t b) {
-  const uint32_t irq = portSET_INTERRUPT_MASK_FROM_ISR();  // своё ядро не переключится и не прервётся
+  const uint32_t irq = portSET_INTERRUPT_MASK_FROM_ISR();  // our own core won't switch tasks or be interrupted
   const int c = xPortGetCoreID();
   HotRing &r = hot[c];
   const uint32_t h = r.head;
@@ -279,7 +280,7 @@ static void pump_locked() {
 }
 
 void halo_trace_pump() {
-  if (!arch || !pump_take()) return;  // переносит другая задача — она и перенесёт
+  if (!arch || !pump_take()) return;  // another task is moving them — it will move these too
   pump_locked();
   pump_give();
 }
@@ -300,7 +301,7 @@ static void trace_enable(bool on) {
     LOG("trace: no memory\n");
     return;
   }
-  if (on) {  // запись с начала
+  if (on) {  // record from the start
     halo_trace_on = false;
     while (!pump_take()) delay(1);
     for (int c = 0; c < 2; c++) hot[c].tail = hot[c].head, hot[c].dropped = 0;
@@ -310,7 +311,7 @@ static void trace_enable(bool on) {
   halo_trace_on = on;
 }
 
-// ---------- Счётчики: память, загрузка ядер, температура ----------
+// ---------- Counters: memory, core load, temperature ----------
 static void sample_counters() {
   static uint32_t heap_at, load_at, temp_at, idle_prev[2], load_t_prev;
   const uint32_t now = millis();
@@ -320,7 +321,7 @@ static void sample_counters() {
     trace_count(TR_HEAP_BLOCK, heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024);
     trace_count(TR_PSRAM, heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
   }
-  if (now - load_at >= 250) {  // время задачи простоя каждого ядра (мкс) против прошедшего
+  if (now - load_at >= 250) {  // each core's idle task time (us) against the time elapsed
     load_at = now;
     const uint32_t t = (uint32_t)esp_timer_get_time();
     for (int c = 0; c < 2; c++) {
@@ -339,14 +340,14 @@ static void sample_counters() {
   }
 }
 
-// halo_loop: перенести события и снять счётчики
+// halo_loop: move the events over and sample the counters
 static void hc_trace_tick() {
   if (!halo_trace_on) return;
   halo_trace_pump();
   sample_counters();
 }
 
-// ---------- Выдача в порт ----------
+// ---------- Output to the port ----------
 
 static void trace_dump() {
   if (!arch) {
@@ -356,11 +357,11 @@ static void trace_dump() {
   }
   const bool was_on = halo_trace_on;
   halo_trace_on = false;
-  delay(2);  // запись, начатая до выключения, успевает закончиться
+  delay(2);  // a write started before switching off gets to finish
   while (!pump_take()) delay(1);
   pump_locked();
   const uint32_t n = min<uint32_t>(arch_n, ARCH_N), first = arch_n - n;
-  const uint32_t dropped = hot[0].dropped + hot[1].dropped;  // буфер ядра переполнился до переноса
+  const uint32_t dropped = hot[0].dropped + hot[1].dropped;  // a core's buffer overflowed before being moved
   uint32_t sum = 0;
   for (uint32_t i = 0; i < n; i++) {
     const TraceRec &r = arch[(first + i) & (ARCH_N - 1)];
@@ -378,7 +379,7 @@ static void trace_dump() {
   Serial.print("CMDS");
   for (int i = 0; i < nc; i++) Serial.printf(" %s", cmds[i]);
   Serial.println();
-  // Кольцо — двумя кусками (от первого события до конца буфера и с начала)
+  // The ring — in two pieces (from the first event to the end of the buffer, and from the start)
   const uint32_t s0 = first & (ARCH_N - 1), n0 = min<uint32_t>(n, ARCH_N - s0);
   const uint8_t *parts[2] = {(const uint8_t *)(arch + s0), (const uint8_t *)arch};
   const size_t lens[2] = {n0 * sizeof(TraceRec), (n - n0) * sizeof(TraceRec)};
@@ -390,8 +391,8 @@ static void trace_dump() {
   halo_trace_on = was_on;
 }
 
-// Сколько стоит запись события: выключенной трассы и включённой, и сколько — само время esp_timer.
-// Каждый замер — лучший из 50 повторов по 20 вызовов: команда идёт в loop(), её перебивают кадры и прерывания
+// What recording an event costs: with the trace off and on, and what reading the esp_timer time itself costs.
+// Each measurement is the best of 50 repeats of 20 calls: the command runs in loop(), frames and interrupts cut in
 static uint32_t bench_min(int what) {
   uint32_t best = UINT32_MAX;
   for (int k = 0; k < 50; k++) {
@@ -415,12 +416,12 @@ static void trace_bench() {
   halo_trace_on = true;
   const uint32_t c_on = bench_min(1);
   trace_enable(false);
-  if (was_on) trace_enable(true);  // замер испортил запись — начать заново
+  if (was_on) trace_enable(true);  // the measurement spoiled the recording — start over
   LOG("trace bench: event %lu cycles = %.2f us (time %lu, off %lu)\n", (unsigned long)c_on, c_on / 240.0f,
       (unsigned long)c_time, (unsigned long)c_off);
 }
 
-// ---------- sys: задачи, память, температура, питание ----------
+// ---------- sys: tasks, memory, temperature, power ----------
 static const char *reset_name(esp_reset_reason_t r) {
   switch (r) {
     case ESP_RST_POWERON: return "power on";
@@ -437,7 +438,7 @@ static const char *reset_name(esp_reset_reason_t r) {
 }
 
 static void cmd_sys(const char *) {
-  // Загрузка задач — с прошлого вызова sys (первый раз — с включения)
+  // Task load — since the previous sys call (the first time — since power-on)
   static struct {
     TaskHandle_t h;
     uint32_t run;
@@ -449,7 +450,7 @@ static void cmd_sys(const char *) {
   const int n = uxTaskGetSystemState(st, 40, &total);
   const uint32_t dt = total - prev_total;
 
-  halo_serial_binary(true);  // ответ длинный — пусть порт подождёт, журнал не вклинивается
+  halo_serial_binary(true);  // a long reply — let the port wait, and the log doesn't cut in
   Serial.printf("sys: up %.1f s, cpu %lu MHz, reset: %s\n", millis() / 1000.0f, (unsigned long)getCpuFrequencyMhz(),
                 reset_name(esp_reset_reason()));
   Serial.printf("memory: internal free %u KB (largest %u KB, lowest ever %u KB), dma %u KB, psram free %u KB of %u\n",

@@ -1,20 +1,21 @@
-"""Музыка для плеера Halo: файлы (ogg, mp3, wav — всё, что читает ffmpeg) → один образ для раздела флеша.
+"""Music for the Halo player: files (ogg, mp3, wav — anything ffmpeg reads) → one image for a flash partition.
 
-Usage / использование:
+Usage:
   python3 tools/halo_music.py HaloWatch [--flash] [--port PORT]
     reads HaloWatch/assets/music.conf (lines: track  file  "Title"  "Artist"), writes build/music/HaloWatch.bin;
     --flash writes it into the "ffat" partition (0x610000: partition scheme app3M_fat9M_16MB) — the firmware itself is
     not touched.
     Needs ffmpeg; for --flash — esptool (pip install esptool, or the one from the Arduino ESP32 core).
 
-Звук: ffmpeg → моно 22 050 Гц, срез ниже 120 Гц (маленький динамик их не играет, а запас громкости съедают),
-громкость всех треков к одной (loudnorm: −14 LUFS, пики не выше −1,5 дБ) → IMA ADPCM, 4 бита на отсчёт (блоки
-по 256 байт: 4 байта заголовка — первый отсчёт и шаг, дальше 504 отсчёта, младшая тетрада первой; так пишет
-ffmpeg adpcm_ima_wav). 22 050 Гц × 4 бита = 11 КБ в секунду: 9,9 МБ раздела — около 15 минут.
+Sound: ffmpeg → mono 22,050 Hz, everything below 120 Hz cut (the small speaker doesn't play it, yet it eats the volume
+headroom), every track brought to one loudness (loudnorm: −14 LUFS, peaks no higher than −1.5 dB) → IMA ADPCM, 4 bits
+per sample (blocks of 256 bytes: a 4-byte header — the first sample and the step, then 504 samples, the low nibble
+first; that is how ffmpeg adpcm_ima_wav writes them). 22,050 Hz × 4 bits = 11 KB per second: the 9.9 MB partition
+holds about 15 minutes.
 
-Образ: заголовок 4 КБ — "HWM1", версия, число треков, частота, размер блока, отсчётов в блоке; на каждый трек 128
-байт: смещение от начала раздела, байты, отсчёты, название (56 байт UTF-8), исполнитель (56). Каждый трек — с
-границы 64 КБ (плата отображает его в память страницами по 64 КБ: esp_partition_mmap).
+Image: a 4 KB header — "HWM1", version, track count, sample rate, block size, samples per block; 128 bytes per
+track: offset from the start of the partition, bytes, samples, title (56 bytes of UTF-8), artist (56). Each track
+starts on a 64 KB boundary (the board maps it into memory in 64 KB pages: esp_partition_mmap).
 """
 import glob
 import os
@@ -27,7 +28,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RATE, BLOCK = 22050, 256
-SPB = (BLOCK - 4) * 2 + 1  # отсчётов в блоке
+SPB = (BLOCK - 4) * 2 + 1  # samples per block
 PART_OFFSET, PART_SIZE = 0x610000, 0x9E0000  # "ffat" in app3M_fat9M_16MB (16 MB flash of the AMOLED-1.8)
 def find_esptool():
     for name in ("esptool", "esptool.py"):
@@ -58,11 +59,11 @@ def read_conf(path):
     tracks = []
     for line in open(path, encoding="utf-8"):
         line = line.strip()
-        if not line.startswith("track"):  # пустые строки и комментарии (#)
+        if not line.startswith("track"):  # empty lines and comments (#)
             continue
         parts = shlex.split(line, comments=True)
         if len(parts) < 4:
-            sys.exit(f"music.conf: нужно track файл \"название\" \"исполнитель\": {line}")
+            sys.exit(f"music.conf: expected track file \"title\" \"artist\": {line}")
         tracks.append((parts[1], parts[2], parts[3]))
     return tracks
 
@@ -74,7 +75,7 @@ def encode(src):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-ac", "1", "-ar", str(RATE), "-af", af,
                         "-c:a", "adpcm_ima_wav", "-block_size", str(BLOCK), out], check=True)
         data = open(out, "rb").read()
-    # WAV: найти fmt (проверить формат) и data
+    # WAV: find fmt (check the format) and data
     pos, fmt, body = 12, None, None
     while pos + 8 <= len(data):
         cid, size = data[pos:pos + 4], struct.unpack_from("<I", data, pos + 4)[0]
@@ -85,8 +86,8 @@ def encode(src):
         pos += 8 + size + (size & 1)
     tag, ch, rate, _, align, _ = fmt
     if tag != 0x11 or ch != 1 or rate != RATE or align != BLOCK:
-        sys.exit(f"{src}: ffmpeg дал не тот формат: {fmt}")
-    body = body[: len(body) // BLOCK * BLOCK]  # неполный последний блок — отбросить
+        sys.exit(f"{src}: ffmpeg gave the wrong format: {fmt}")
+    body = body[: len(body) // BLOCK * BLOCK]  # an incomplete last block — dropped
     return body, len(body) // BLOCK * SPB
 
 
@@ -98,7 +99,7 @@ def main():
     name = os.path.basename(sketch.rstrip("/"))
     tracks = read_conf(os.path.join(sketch, "assets", "music.conf"))
     if not tracks:
-        sys.exit("в music.conf нет треков")
+        sys.exit("no tracks in music.conf")
     head = bytearray(4096)
     struct.pack_into("<4sHHIHH", head, 0, b"HWM1", 1, len(tracks), RATE, BLOCK, SPB)
     blob = bytearray()
@@ -108,15 +109,15 @@ def main():
         t, a = title.encode("utf-8")[:55], artist.encode("utf-8")[:55]
         struct.pack_into("<III56s56s", head, 16 + i * 128, off, len(body), samples, t, a)
         blob += b"\xff" * (off - 0x10000 - len(blob)) + body
-        print(f"  {title} — {artist}: {int(samples / RATE) // 60}:{int(samples / RATE) % 60:02d}, {len(body) / 1024:.0f} КБ")
+        print(f"  {title} — {artist}: {int(samples / RATE) // 60}:{int(samples / RATE) % 60:02d}, {len(body) / 1024:.0f} KB")
         off = (0x10000 + len(blob) + 0xFFFF) & ~0xFFFF
     image = bytes(head) + b"\xff" * (0x10000 - len(head)) + bytes(blob)
     if len(image) > PART_SIZE:
-        sys.exit(f"образ {len(image) / 1e6:.1f} МБ больше раздела ({PART_SIZE / 1e6:.1f} МБ)")
+        sys.exit(f"the image, {len(image) / 1e6:.1f} MB, is bigger than the partition ({PART_SIZE / 1e6:.1f} MB)")
     os.makedirs(os.path.join(ROOT, "build", "music"), exist_ok=True)
     path = os.path.join(ROOT, "build", "music", name + ".bin")
     open(path, "wb").write(image)
-    print(f"{len(tracks)} треков, {len(image) / 1e6:.1f} МБ → {path}")
+    print(f"{len(tracks)} tracks, {len(image) / 1e6:.1f} MB → {path}")
     if "--flash" in sys.argv:
         # After writing — a watchdog reset: the usual RTS reset leaves the AMOLED-1.8 in download mode
         subprocess.run(find_esptool() + ["--chip", "esp32s3", "--port", find_port(), "--baud", "921600", "--after",
