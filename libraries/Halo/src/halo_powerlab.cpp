@@ -36,7 +36,7 @@ static const char *const PANEL[] = {"on", "off (0x28)", "idle mode (0x39)", "sle
                                     "power cut (EXIO1 low)"};
 static volatile int panel = P_ON, job_to;
 static uint32_t slp_in_ms;  // Sleep In sent then: Sleep Out only 120 ms later (CO5300 datasheet)
-static bool touch_asleep, adc_on, pm_on;
+static bool touch_asleep, touch_auto, adc_on, pm_on;
 static int fill = -1, bright = -1;
 
 static uint8_t pmu_r(uint8_t r) {
@@ -125,7 +125,7 @@ static void touch_set(bool on) {
     }
     if (!ok) LOG("power: touch chip did not take the sleep command\n");
   }
-  touch_asleep = !on;
+  touch_asleep = !on, touch_auto = false;
 }
 
 // ---------- The report ----------
@@ -186,8 +186,9 @@ static void report() {
 }
 
 static void help() {
-  LOG("power — report | cpu 240|160|80 | panel on|off|idle|sleep|deep|cut | white [B] | black [B] | fill RGB565 [B] | "
-      "fill off | bright N|off | touch sleep|on|auto|noauto | frames off|on | audio off|on | nap N | pm [off] | reg A R [V] | reset\n");
+  LOG("power — report | cpu 240|160|80 | panel on|off|idle|sleep|deep|cut | white [B] | black [B] | fill RGB565 [B]\n");
+  LOG("power — fill off | bright N|off | touch sleep|on|auto|noauto | frames off|on | audio off|on | nap N | pm [off]\n");
+  LOG("power — reg A R [V] (I2C, hex) | reset (everything back)\n");
 }
 
 static void set_fill(int c, int b) {
@@ -238,6 +239,7 @@ static void cmd_power(const char *a) {
       const bool aut = !strcmp(w2, "auto");
       touch_set(true);
       if (aut) halo_i2c_write(tp, 0xFE, 0x00), halo_i2c_write(tp, 0xF9, 0x02);  // low-power after 2 s idle
+      touch_auto = aut;
       return (void)LOG("power: touch chip auto low-power %s\n", aut ? "ON (after 2 s idle)" : "off (always full scan)");
     }
     if (strcmp(w2, "sleep") && strcmp(w2, "on")) return help();
@@ -263,11 +265,10 @@ static void cmd_power(const char *a) {
     c.max_freq_mhz = 240, c.min_freq_mhz = on ? 80 : 240, c.light_sleep_enable = on;
     const esp_err_t e = esp_pm_configure(&c);
     if (e == ESP_OK) pm_on = on;
-    return (void)LOG("power: esp_pm_configure (DFS 80..240 MHz, automatic light sleep %s): %s%s\n", on ? "on" : "off",
-                     esp_err_to_name(e),
-                     e == ESP_ERR_NOT_SUPPORTED ? " — CONFIG_PM_ENABLE is off in this Arduino core: no DFS, no "
-                                                  "automatic light sleep (power cpu and power nap instead)"
-                                                : "");
+    LOG("power: esp_pm_configure (DFS 80..240 MHz, auto light sleep %s): %s\n", on ? "on" : "off", esp_err_to_name(e));
+    if (e == ESP_ERR_NOT_SUPPORTED)
+      LOG("power: CONFIG_PM_ENABLE is off in this Arduino core: no DFS, no automatic light sleep (see cpu, nap)\n");
+    return;
   }
   if (!strcmp(w1, "reg")) {
     const uint8_t addr = strtol(w2, nullptr, 16), reg = strtol(w3, nullptr, 16);
@@ -286,7 +287,7 @@ static void cmd_power(const char *a) {
     if (!hf_lab_frames_on()) hf_lab_frames(true);
     if (panel != P_ON) panel_set(P_ON);
     if (fill >= 0 || bright >= 0) set_fill(-1, -1);
-    if (touch_asleep) touch_set(true);
+    if (touch_asleep || touch_auto) touch_set(true);
     if (ha_lab_audio(-1) == 0) ha_lab_audio(1);
     return (void)LOG("power: everything back to normal\n");
   }
