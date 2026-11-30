@@ -234,6 +234,7 @@ void hd_set_brightness(uint8_t level) {  // the bus is free (between frames)
 }
 
 void hd_panel_setup(bool on);
+void hd_te_idle(bool on);
 
 // Off: Display Off (0x28) and Sleep In (0x10). Display Off alone only blanks the picture — the panel goes on scanning
 // at 60 Hz with its boosters and oscillator running (its TE keeps coming); Sleep In stops them (~0.1 mA, CO5300
@@ -265,8 +266,6 @@ int hd_mode() {  // for the power report: bit 0 — asleep (hd_set_power), bit 1
 }
 
 // ---------- Power lab (halo_powerlab.cpp): raw panel commands, all between frames (the bus is free) ----------
-void hd_te_idle(bool on);
-
 void hd_command(uint8_t cmd, int data) {  // data < 0 — no parameter
   if ((cmd == 0x38 || cmd == 0x39) && idle != (cmd == 0x39)) idle = cmd == 0x39, hd_te_idle(idle);
   own_cmd(cmd, data >= 0 ? (uint32_t)data : 0, data >= 0 ? 1 : 0);
@@ -276,7 +275,7 @@ void hd_command(uint8_t cmd, int data) {  // data < 0 — no parameter
 // datasheet, 11h), a reset all of them. Then brightness, TE and display on (or off). The panel is then out of Idle
 // Mode as well (seen by its TE: 60 a second again after a Sleep In and Sleep Out in Idle Mode)
 void hd_panel_setup(bool on) {
-  idle = false;
+  if (idle) idle = false, hd_te_idle(false);
   own_cmd(0xFE, 0x00, 1);
   own_cmd(0xC4, 0x80, 1);
   own_cmd(0x3A, 0x55, 1);

@@ -335,6 +335,6 @@ void hp_frame_end() {
   ht_pwr_drop();  // a PWR press during the sleep is not a press either (before "asleep" goes: no gap for the poll)
   asleep = false, woke = w;
   ht_touch_low_power(false, !touched && w != HALO_WAKE_TIMER);
-  if (touched) hu_swallow_touch();
+  if (touched) hu_swallow_touch(), ht_kick();  // a report read now: the chip's setting goes out after it
   if (w == HALO_WAKE_BOOT) hf_swallow_boot();
 }

@@ -370,9 +370,10 @@ void ht_touch_setup(bool low_power) {
 // The low-power scan only while the board sleeps (halo_power.cpp): in it the chip notices a touch late, and a light,
 // quick swipe was sometimes missed — while the screen is in use it scans at full rate. Switching it on: the chip is
 // scanning at full rate and answers at once. Off: in its low-power scan it does not answer I2C. Woken by a touch, the
-// chip is awake: the task reads a report now and writes the setting after it. Woken by anything else (reset = true:
-// BOOT, motion, the wake command), no report would come and the chip stayed in its low-power scan with the screen in
-// use, until the first touch: it is brought out by its reset pin (touch_wake_reset, in the touch task — 170 ms)
+// chip is awake: the setting is written after the next report the task reads (the sleep asks it to read one now:
+// ht_kick). Woken by anything else (reset = true: BOOT, motion, the wake command), no report would come and the chip
+// stayed in its low-power scan with the screen in use, until the first touch: it is brought out by its reset pin
+// (touch_wake_reset, in the touch task — 170 ms)
 void ht_touch_low_power(bool on, bool reset) {
   if (!dev || rev != HALO_REV_V2) return;
   lp_asleep = on;
@@ -381,7 +382,7 @@ void ht_touch_low_power(bool on, bool reset) {
     halo_i2c_write(dev, 0xFE, 0x00);
   } else {
     lp_want = 0x01, tp_reset = reset;
-    ht_kick();
+    if (reset) ht_kick();  // the touch task: now, not when its wait runs out
   }
 }
 
@@ -414,7 +415,7 @@ bool ht_begin() {
     // Rails with nothing on them (schematic: only DCDC1 → VCC3V3 and ALDO1 → A3V3 are wired; DCDC2–4 have no
     // inductor, ALDO2–4 go to test pads, BLDO1–2, CPUSLDO and DLDO1–2 to nothing) — off. The chip comes up with them
     // all on (0x80 = 0x0F, 0x90 = 0xFF, 0x91 = 0x01). ALDO1 too, until the first sound (halo_audio.cpp)
-    pmu_update(0x80, 0x0E, 0x00);  // DCDC2, DCDC3, DCDC4 (bit 0 — DCDC1, the board's own 3.3 V — as read)
+    pmu_update(0x80, 0x0E, 0x01);  // DCDC2, DCDC3, DCDC4; bit 0 — DCDC1, the 3.3 V this runs on — never written as 0
     reg_write(pmu, 0x90, 0x00);    // ALDO1–4, BLDO1–2, CPUSLDO, DLDO1
     pmu_update(0x91, 0x01, 0x00);  // DLDO2
   }

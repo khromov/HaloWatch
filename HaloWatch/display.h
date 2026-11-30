@@ -15,13 +15,13 @@
 // boot — the same press from the serial port.
 //
 // The lock (PWR, on any screen — but not in Always On or with the screen off: power.h drops the press there): a
-// click locks — touches stop working (halo_touch_on: no taps, swipes or gestures) and the
-// brightness glides down to the slider's lowest step; a long press (~1.5 s, the power chip decides; holding 6–10 s
-// powers the board off in hardware) unlocks — the brightness glides back to the slider's value. While locked, a small
-// lock sits at the very top, where the Weather screen and the gallery show the time (that time gives way to it, ui_lock):
-// it fades and grows in, wiggles when the locked screen is touched, and opens (the open lock) as it fades out on
-// unlocking. The lock is kept in flash (settings.h): after a reboot the watch starts locked. Commands pwr / pwr long —
-// the same presses.
+// click locks — touches stop working (halo_touch_on: no taps, swipes or gestures) and the brightness glides down to
+// the slider's lowest step; a long press (~1.5 s, the power chip decides; holding 6–10 s powers the board off in
+// hardware) unlocks — the brightness glides back to the slider's value. While locked, a small lock sits at the very
+// top, where the Weather screen and the gallery show the time (that time gives way to it, ui_lock): it fades and
+// grows in, wiggles when the locked screen is touched, and opens (the open lock) as it fades out on unlocking. The
+// lock is kept in flash (settings.h): after a reboot the watch starts locked. Commands pwr / pwr long — the same
+// presses.
 // Included from HaloWatch.ino after face.h, before settings.h.
 
 #define DP_STEPS 8
