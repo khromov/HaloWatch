@@ -198,8 +198,30 @@ and switches test states for a meter: `power cpu 80|240|auto`, `power panel slee
 
 ## Install
 
-There is no ready file for the 1.8 yet (the `HaloWatch-v1.1-full.bin` in the original repository's releases is for
-the round 1.75C). Build it from source.
+### Ready file (easiest)
+
+Download **`HaloWatch-v2.0-full.bin`** from [Releases](../../releases) — it holds the firmware and the music. Write it
+to the board at address **0x0**. It replaces everything on the flash, saved settings (brightness, lock, battery
+history) included. (The `HaloWatch-v1.1-full.bin` in the original repository is for the round 1.75C.)
+
+**In the browser** (Chrome or Edge, any OS): open [ESP Tool](https://espressif.github.io/esptool-js/), connect the
+board by USB, press **Connect**, set the flash address to `0x0`, choose the file and press **Program**.
+
+**From the command line** (macOS, Linux, Windows; needs Python 3):
+
+```bash
+pip install esptool
+esptool --chip esp32s3 --after watchdog-reset write-flash 0x0 HaloWatch-v2.0-full.bin
+```
+
+esptool finds the board itself; if not, add `--port` with the board's port: `/dev/cu.usbmodem101` on macOS,
+`/dev/ttyACM0` on Linux, `COM5` on Windows. On Linux you may need to add yourself to the `dialout` group first.
+
+If the board doesn't connect: hold **BOOT**, plug in the cable, release **BOOT**, and try again. If the screen stays
+black after writing, replug the cable (see below: the usual reset over USB can leave this board in download mode).
+
+Then set the clock from your computer (with this repository checked out; needs `pyserial`, which comes with esptool):
+`python3 tools/halo_time.py`. Until then the watch starts at a random time.
 
 ### From source
 
@@ -282,7 +304,7 @@ USB too — for measurements only: after a long real sleep our Mac dropped the b
 
 | Version | What's new |
 | --- | --- |
-| this branch (unreleased) | Port to the ESP32-S3-Touch-AMOLED-1.8 (V1 and V2): rectangular layout, the real-time clock, power work (CPU scaling, panel sleep, audio and touch power-down); fixes from a code review (frame engine, sleep and wake, power chip, clock, sound) |
+| [2.0](../../releases/tag/v2.0) | Port to the ESP32-S3-Touch-AMOLED-1.8 (V1 and V2): rectangular layout, the real-time clock, power work (CPU scaling, panel sleep, audio and touch power-down); fixes from a code review (frame engine, sleep and wake, power chip, clock, sound) |
 | [1.1](https://github.com/PopaSpinka/HaloWatch/releases/tag/v1.1) | Always On and sleep (wake by touch, BOOT or picking the watch up), steadier motion, smoother dragging, BOOT puts the board to sleep (1.75C) |
 | [1.0](https://github.com/PopaSpinka/HaloWatch/releases/tag/v1.0) | First release (1.75C) |
 
